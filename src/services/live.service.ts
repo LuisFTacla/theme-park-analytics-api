@@ -37,15 +37,11 @@ export async function getLiveData(parkId: number): Promise<LiveRide[]> {
   // Filtra apenas atrações mecânicas para o BCW
   // Filtra atrações elegíveis conforme o parque
   const filtered = allRides.filter(ride => {
-    if (parkId === 319) {
-      return BCW_MECHANICAL_IDS.includes(ride.id);
-    }
-
     if (parkId === 6) {
       return MAGIC_KINGDOM_MECHANICAL_IDS.includes(ride.id);
     }
 
-    if (parkId === 6) {
+    if (parkId === 5) {
       return EPCOT_MECHANICAL_IDS.includes(ride.id);
     }
 
