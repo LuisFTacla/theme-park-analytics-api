@@ -6,10 +6,18 @@ import {
   HourlyAverage, DailyAverage, HeatmapDataPoint, DailyEvolutionPoint,
   DailyRideAverage, ForecastResponse, BacktestPoint,
   RideStats, RideHeatmapHistoryPoint, RideHistoricalProfilePoint, ShowSession,
+  BCW_MECHANICAL_IDS,
   MAGIC_KINGDOM_MECHANICAL_IDS, EPCOT_MECHANICAL_IDS,
   HOLLYWOOD_STUDIOS_MECHANICAL_IDS,
   ANIMAL_KINGDOM_MECHANICAL_IDS
 } from '../types';
+
+const MECHANICAL_IDS_BY_PARK: Record<number, number[]> = {
+  6: MAGIC_KINGDOM_MECHANICAL_IDS,
+  5: EPCOT_MECHANICAL_IDS,
+  7: HOLLYWOOD_STUDIOS_MECHANICAL_IDS,
+  8: ANIMAL_KINGDOM_MECHANICAL_IDS,
+};
 
 // Cache em memória: TTL em segundos
 const cache = new NodeCache();
@@ -159,14 +167,6 @@ export async function getDailyAverages(
   const cached = cache.get<{ data: DailyAverage[]; years: number[] }>(cacheKey);
   if (cached) return cached;
 
-  // Os dias já acumulados vêm do agregado; o trecho que ainda não entrou nele
-  // (desde `processado_ate`, menos de um dia normalmente) vem da tabela bruta,
-  // pra o dia de hoje aparecer atualizado. O limite fixo de 7 dias existe só
-  // pra podar partições -- filtro por subquery não poda.
-  //
-  // `sessoes` só tem linha pros dias em que a coleta de shows já rodou (a
-  // partir de 2026-09-24) -- pra dias mais antigos o LEFT JOIN devolve NULL,
-  // e o front simplesmente não mostra a contagem (ver CalendarGrid.tsx).
   const query = `
     WITH somas AS (
       SELECT data_local, n_positivos, soma_positivos
@@ -192,8 +192,6 @@ export async function getDailyAverages(
       HAVING SUM(n_positivos) > 0
     ),
     sessoes AS (
-      -- Portal da Escuridão não é um show com sessões, é um labirinto que
-      -- fica simplesmente aberto/fechado -- não entra nessa contagem.
       SELECT
         data_local,
         COUNT(DISTINCT CONCAT(CAST(atracao_id AS STRING), '|', periodo_de, '|', periodo_ate)) as show_sessions
@@ -224,10 +222,8 @@ export async function getDailyAverages(
       ? row.data_local.value
       : String(row.data_local);
 
-    // Forçamos o append de "T00:00:00Z" para garantir o parse isolado em UTC puro
     const date = new Date(`${dateStr}T00:00:00Z`);
 
-    // week_of_year calculada de forma segura usando os milissegundos UTC
     const startOfYear = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
     const weekOfYear = Math.ceil(((date.getTime() - startOfYear.getTime()) / 86400000 + startOfYear.getUTCDay() + 1) / 7);
 
@@ -235,7 +231,6 @@ export async function getDailyAverages(
       data_local: dateStr,
       ano_registro: Number(row.ano_registro),
       wait_time: Number(row.wait_time),
-      // 🌟 LER SEMPRE OS MÉTODOS UTC PARA NÃO DEPENDER DO FUSO DO SERVIDOR
       year: date.getUTCFullYear(),
       month: date.getUTCMonth() + 1,
       day: date.getUTCDate(),
@@ -265,17 +260,9 @@ export async function getDailyHeatmapData(
 
   const bloco = intervalMinutes;
 
-  // Filtra atrações elegíveis no Heatmap do Magic Kingdom
-  const MECHANICAL_IDS_BY_PARK: Record<number, number[]> = {
-    6: MAGIC_KINGDOM_MECHANICAL_IDS,
-    5: EPCOT_MECHANICAL_IDS,
-    7: HOLLYWOOD_STUDIOS_MECHANICAL_IDS,
-    8: ANIMAL_KINGDOM_MECHANICAL_IDS,
-  };
-
-  const parkIds = MECHANICAL_IDS_BY_PARK[parkId];
-  const rideFilter = parkIds && parkIds.length > 0
-    ? `AND ride_id IN (${parkIds.join(',')})`
+  const eligibleRideIds = MECHANICAL_IDS_BY_PARK[parkId] ?? [];
+  const rideFilter = eligibleRideIds.length > 0
+    ? `AND ride_id IN (${eligibleRideIds.join(',')})`
     : '';
 
   const query = `
@@ -288,6 +275,8 @@ export async function getDailyHeatmapData(
       FROM \`${DATASET}\`
       WHERE park_id = ${parkId}
         ${rideFilter}
+        AND wait_time > 0
+        AND wait_time <= ${MAX_VALID_WAIT_TIME}
         AND ${operatingDayWhereClause(timezone, date)}
     )
     SELECT
@@ -500,6 +489,8 @@ export async function getDailyEvolution(
       AVG(wait_time) as wait_time
     FROM \`${DATASET}\`
     WHERE park_id = ${parkId}
+      AND wait_time > 0
+      AND wait_time <= ${MAX_VALID_WAIT_TIME}
       AND ${operatingDayWhereClause(timezone, date)}
     GROUP BY hora, minuto
     ORDER BY ${operatingDayOrderBy('minuto')}
@@ -579,20 +570,9 @@ export async function getLiveFromBigQuery(parkId: number): Promise<any[]> {
       wait_time: Number(r.wait_time)
     }))
     .filter(ride => {
-      if (parkId === 6) {
-        return MAGIC_KINGDOM_MECHANICAL_IDS.includes(ride.id);
-      }
-      if (parkId === 5) {
-        return EPCOT_MECHANICAL_IDS.includes(ride.id);
-      }
-      if (parkId === 7) {
-        return HOLLYWOOD_STUDIOS_MECHANICAL_IDS.includes(ride.id);
-      }
-      if (parkId === 8) {
-        return ANIMAL_KINGDOM_MECHANICAL_IDS.includes(ride.id);
-      }
-
-      return true;
+      const allowedIds = MECHANICAL_IDS_BY_PARK[parkId];
+      if (!allowedIds || allowedIds.length === 0) return true;
+      return allowedIds.includes(ride.id);
     });
   // Salva no cache de curta duração (2 minutos)
   cache.set(cacheKey, result, CACHE_TTL.EVOLUTION);
