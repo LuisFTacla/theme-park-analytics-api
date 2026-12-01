@@ -58,7 +58,7 @@ export interface RideHistoricalProfilePoint {
   label_tempo: string;
 }
 
-// ─── Horários de shows (só BCW, hoje) ────────────────────────────────────────
+// ─── Horários de shows (BCW e WDW) ──────────────────────────────────────────
 
 export interface ShowSession {
   atracao_id: number;
@@ -66,6 +66,37 @@ export interface ShowSession {
   periodo_de: string;  // "HH:MM:SS"
   periodo_ate: string; // "HH:MM:SS"
 }
+
+export interface MeetAndGreetSession {
+  personagem_id: number;
+  nome: string;
+  area?: string;
+  periodo_de?: string;  // "HH:MM:SS" (ex: BCW)
+  periodo_ate?: string; // "HH:MM:SS" (ex: BCW)
+  wait_time?: number;   // minutos de fila (ex: WDW / Queue-Times)
+  is_open?: boolean;    // status ao vivo/dia (ex: WDW / Queue-Times)
+}
+
+export const EPCOT_MEET_GREET_IDS = [6701, 13627];
+
+export const MAGIC_KINGDOM_MEET_GREET_IDS = [
+  128, 147, 6699, 144, 145, 146, 15395, 6700,
+];
+
+export const HOLLYWOOD_STUDIOS_MEET_GREET_IDS = [
+  6704, 12425, 6703, 15402,
+];
+
+export const ANIMAL_KINGDOM_MEET_GREET_IDS = [
+  17661, 116,
+];
+
+export const MEET_GREET_IDS_BY_PARK: Record<number, number[]> = {
+  5: EPCOT_MEET_GREET_IDS,
+  6: MAGIC_KINGDOM_MEET_GREET_IDS,
+  7: HOLLYWOOD_STUDIOS_MEET_GREET_IDS,
+  8: ANIMAL_KINGDOM_MEET_GREET_IDS,
+};
 
 export interface LiveRide {
   id: number;
@@ -192,16 +223,17 @@ export const MAGIC_KINGDOM_MECHANICAL_IDS = [
 
 // Atrações elegíveis do EPCOT (park_id 5)
 export const EPCOT_MECHANICAL_IDS = [
-  155, 159, 10093, 158, 160, 156, 16467, 153, 152, 829, 2679, 466, 8956
+  155, 159, 10093, 158, 160, 156, 16467, 153, 152, 829, 2679, 466, 8956,
 ];
 
-// Atrações elegíveis do EPCOT (park_id 5)
+// Atrações elegíveis do Hollywood Studios (park_id 7)
 export const HOLLYWOOD_STUDIOS_MECHANICAL_IDS = [
-  120, 7333, 6361, 117, 6368, 6369, 16343, 123, 5477, 5476
-]
+  120, 7333, 6361, 117, 6368, 6369, 16343, 123, 5477, 5476,
+];
 
+// Atrações elegíveis do Animal Kingdom (park_id 8)
 export const ANIMAL_KINGDOM_MECHANICAL_IDS = [
-  651, 113, 655, 110, 112, 14943, 4439, 4438 
+  651, 113, 655, 110, 112, 14943, 4439, 4438,
 ];
 
 export const MECHANICAL_IDS_BY_PARK: Record<number, number[]> = {

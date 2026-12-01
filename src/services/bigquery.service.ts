@@ -6,10 +6,10 @@ import {
   HourlyAverage, DailyAverage, HeatmapDataPoint, DailyEvolutionPoint,
   DailyRideAverage, ForecastResponse, BacktestPoint,
   RideStats, RideHeatmapHistoryPoint, RideHistoricalProfilePoint, ShowSession,
-  BCW_MECHANICAL_IDS,
   MAGIC_KINGDOM_MECHANICAL_IDS, EPCOT_MECHANICAL_IDS,
   HOLLYWOOD_STUDIOS_MECHANICAL_IDS,
-  ANIMAL_KINGDOM_MECHANICAL_IDS
+  ANIMAL_KINGDOM_MECHANICAL_IDS,
+  MeetAndGreetSession
 } from '../types';
 
 const MECHANICAL_IDS_BY_PARK: Record<number, number[]> = {
@@ -37,6 +37,16 @@ const CACHE_TTL = {
 const DATASET = 'theme-park-queue-data.theme_park_queues.historical-data';
 const BACKTEST_TABLE = 'theme-park-queue-data.theme_park_queues.backtest_previsoes';
 const SHOWS_TABLE = 'theme-park-queue-data.theme_park_queues.bcw_shows_schedule';
+const MEET_GREET_TABLE = 'theme-park-queue-data.theme_park_queues.bcw_meet_and_greet_schedule';
+const WDW_SHOWS_TABLE = 'theme-park-queue-data.theme_park_queues.wdw_shows_schedule';
+const WDW_PARK_IDS = new Set([5, 6, 7, 8]);
+
+const MEET_GREET_IDS_BY_PARK: Record<number, number[]> = {
+  5: [6701, 13627],
+  6: [128, 147, 6699, 144, 145, 146, 15395, 6700],
+  7: [6704, 12425, 6703, 15402],
+  8: [17661, 116],
+};
 
 // Agregados incrementais do histórico (ver sql/ na raiz da API). As consultas
 // que olham "todos os dias" leem daqui em vez da tabela bruta: alguns MB por
@@ -85,20 +95,27 @@ const MAX_VALID_WAIT_TIME = 300;
 // front (theme-park-analytics/src/utils/operatingHours.ts).
 const OPERATING_DAY_START_HOUR = 4;
 
-// A tabela é particionada por DATE(timestamp_utc) (UTC) e clusterizada por
-// park_id. O BigQuery só poda partições com filtro direto em `timestamp_utc` —
-// `DATE(timestamp_utc, '<tz>')` NÃO poda, e sem poda a query lê a tabela
-// inteira (cobrança por bytes lidos). Por isso as queries limitadas no tempo
-// levam um filtro redundante em `timestamp_utc`, com folga pra cobrir o fuso.
-
 /** Janela de busca do status ao vivo — folga pra dias em que o parque não abre. */
 const LIVE_LOOKBACK_DAYS = 7;
 
+function getTodayDateInTimezone(timezone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().split('T')[0];
+  }
+}
+
 /**
- * Helper de SQL: alterna entre buscar o "corpo" de um dia (a partir de
- * `OPERATING_DAY_START_HOUR`) e a "cauda" que viraram a madrugada (antes de
- * `OPERATING_DAY_START_HOUR`, mas já no dia seguinte no calendário) — depois
- * ordena os dois trechos de forma contínua, cauda por último.
+- Helper de SQL: alterna entre buscar o "corpo" de um dia (a partir de
+- `OPERATING_DAY_START_HOUR`) e a "cauda" que viraram a madrugada (antes de
+- `OPERATING_DAY_START_HOUR`, mas já no dia seguinte no calendário) — depois
+- ordena os dois trechos de forma contínua, cauda por último.
  */
 function operatingDayWhereClause(timezone: string, date: string): string {
   // [dia-1, dia+2) em UTC cobre o dia operacional local em qualquer fuso.
@@ -296,17 +313,12 @@ export async function getDailyHeatmapData(
       String(r.hora).padStart(2, '0') + ':' + String(r.minuto_bloco).padStart(2, '0'),
   }));
 
-  // Dados do dia atual têm TTL menor para refletir atualizações mais rápidas
-  const isToday = date === new Date().toISOString().split('T')[0];
+  const isToday = date === getTodayDateInTimezone(timezone);
   cache.set(cacheKey, result, isToday ? CACHE_TTL.EVOLUTION : CACHE_TTL.HEATMAP);
   return result;
 }
 
 // ─── ESTATÍSTICAS DE UMA ATRAÇÃO (modal de detalhe) ──────────────────────────
-// `rideName` vem de input do usuário (nome da atração, texto livre com acentos,
-// parênteses etc.) — por isso usamos parâmetros nomeados do BigQuery em vez de
-// interpolar a string na query, diferente do restante deste arquivo que só
-// interpola valores já validados como número/data por regex.
 
 export async function getRideStats(
   parkId: number,
@@ -318,8 +330,6 @@ export async function getRideStats(
   const cached = cache.get<RideStats>(cacheKey);
   if (cached) return cached;
 
-  // Histórico vem do agregado; o dia selecionado, da tabela bruta com poda
-  // de partição ([dia-1, dia+2) em UTC cobre a data local em qualquer fuso).
   const query = `
     WITH historico AS (
       SELECT
@@ -356,7 +366,7 @@ export async function getRideStats(
     dailyMax: row.daily_max != null ? Number(row.daily_max) : null,
   };
 
-  const isToday = date === new Date().toISOString().split('T')[0];
+  const isToday = date === getTodayDateInTimezone(timezone);
   cache.set(cacheKey, result, isToday ? CACHE_TTL.EVOLUTION : CACHE_TTL.RIDE_STATS);
   return result;
 }
@@ -416,9 +426,6 @@ export async function getRideHeatmapHistory(
 }
 
 // ─── PERFIL HISTÓRICO CONTÍNUO DE UMA ATRAÇÃO ────────────────────────────────
-// Média histórica por bloco de tempo (não por hora cheia) — usado pra desenhar
-// a linha de "média histórica" no mesmo eixo contínuo do gráfico do dia, em vez
-// de um degrau por hora.
 
 export async function getRideHistoricalProfile(
   parkId: number,
@@ -438,11 +445,6 @@ export async function getRideHistoricalProfile(
   return result;
 }
 
-/**
- * Média histórica por bloco de `bloco` minutos, a partir dos blocos de 5 min
- * do agregado. Os intervalos aceitos (5/10/15/30/60) são múltiplos de 5, então
- * reagrupar somas e contagens dá exatamente a mesma média que a tabela bruta.
- */
 async function queryHistoricalProfile(
   countColumn: 'n_validos' | 'n_positivos',
   sumColumn: 'soma_validos' | 'soma_positivos',
@@ -502,15 +504,13 @@ export async function getDailyEvolution(
     wait_time: Number(r.wait_time),
   }));
 
-  const isToday = date === new Date().toISOString().split('T')[0];
+  const isToday = date === getTodayDateInTimezone(timezone);
   cache.set(cacheKey, result, isToday ? CACHE_TTL.EVOLUTION : CACHE_TTL.HEATMAP);
   return result;
 }
 
 // ─── PERFIL HISTÓRICO CONTÍNUO DO PARQUE (todas as atrações) ─────────────────
-// Contraparte histórica de `getDailyEvolution` — mesma agregação (sem filtrar
-// wait_time > 0, pra ficar comparável com a evolução de um dia específico),
-// mas por bloco de tempo e com todos os dias agregados.
+
 export async function getParkHistoricalProfile(
   parkId: number,
   intervalMinutes: number
@@ -535,8 +535,6 @@ export async function getLiveFromBigQuery(parkId: number): Promise<any[]> {
   const cached = cache.get<any[]>(cacheKey);
   if (cached) return cached;
 
-  // Query que descobre o último timestamp inserido para o parque
-  // e traz todas as atrações registradas exatamente nesse instante.
   const query = `
     WITH ultimo_registro AS (
       SELECT MAX(timestamp_utc) as max_ts
@@ -547,8 +545,6 @@ export async function getLiveFromBigQuery(parkId: number): Promise<any[]> {
     SELECT 
       ride_id as id,
       ${RIDE_NAME_EXPR} as name,
-      -- Se o seu job já salva o estado (aberto/fechado), ajuste o campo abaixo. 
-      -- Caso não salve, assumimos true se houver tempo de espera ou mapeie o campo correto.
       IFNULL(is_open, true) as is_open, 
       wait_time
     FROM \`${DATASET}\`, ultimo_registro
@@ -560,8 +556,6 @@ export async function getLiveFromBigQuery(parkId: number): Promise<any[]> {
 
   const [rows] = await bq.query({ query });
 
-  // Como os dados já vêm tratados e filtrados pelo seu Job de coleta no BigQuery,
-  // basta tipar e estruturar o retorno esperado pela rota.
   const result = rows
     .map(r => ({
       id: Number(r.id),
@@ -574,7 +568,7 @@ export async function getLiveFromBigQuery(parkId: number): Promise<any[]> {
       if (!allowedIds || allowedIds.length === 0) return true;
       return allowedIds.includes(ride.id);
     });
-  // Salva no cache de curta duração (2 minutos)
+
   cache.set(cacheKey, result, CACHE_TTL.EVOLUTION);
   return result;
 }
@@ -668,8 +662,6 @@ export async function getForecastCalendarDays(
 
   const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-  // Agrega a previsão por atração em uma média diária do parque,
-  // na mesma métrica usada pelo calendário histórico (getDailyAverages)
   const porDia = new Map<string, number[]>();
   for (const p of forecast.previsoes) {
     const arr = porDia.get(p.data_local) ?? [];
@@ -702,11 +694,7 @@ export async function getForecastCalendarDays(
   return result;
 }
 
-// ─── HORÁRIOS DE SHOWS (só BCW) ───────────────────────────────────────────────
-// A tabela é append-only (cada coleta das 10h/12h grava um snapshot) e o
-// próprio coletor já deduplica antes de gravar -- mas o SELECT DISTINCT aqui
-// é uma segurança barata a mais contra qualquer linha duplicada que já
-// existisse antes dessa dedução ter sido corrigida na coleta.
+// ─── HORÁRIOS DE SHOWS (BCW e WDW) ──────────────────────────────────────────
 
 export async function getShowsSchedule(
   parkId: number,
@@ -716,14 +704,30 @@ export async function getShowsSchedule(
   const cached = cache.get<ShowSession[]>(cacheKey);
   if (cached) return cached;
 
-  const query = `
-    SELECT DISTINCT atracao_id, nome, periodo_de, periodo_ate
-    FROM \`${SHOWS_TABLE}\`
-    WHERE park_id = @parkId AND data_local = @date
-    ORDER BY periodo_de
-  `;
+  let rows: any[] = [];
 
-  const [rows] = await bq.query({ query, params: { parkId, date } });
+  if (parkId === 319) {
+    const query = `
+      SELECT DISTINCT atracao_id, nome, periodo_de, periodo_ate
+      FROM \`${SHOWS_TABLE}\`
+      WHERE park_id = @parkId AND data_local = @date
+      ORDER BY periodo_de
+    `;
+    [rows] = await bq.query({ query, params: { parkId, date } });
+  } else if (WDW_PARK_IDS.has(parkId)) {
+    const query = `
+      SELECT DISTINCT
+        MOD(ABS(FARM_FINGERPRINT(CONCAT(CAST(park_id AS STRING), ':', nome))), 2147483647) as atracao_id,
+        nome,
+        periodo_de,
+        periodo_ate
+      FROM \`${WDW_SHOWS_TABLE}\`
+      WHERE park_id = @parkId AND data_local = @date
+      ORDER BY periodo_de
+    `;
+    [rows] = await bq.query({ query, params: { parkId, date } });
+  }
+
   const result: ShowSession[] = rows.map((r: any) => ({
     atracao_id: Number(r.atracao_id),
     nome: String(r.nome),
@@ -735,6 +739,104 @@ export async function getShowsSchedule(
   return result;
 }
 
+// ─── MEET & GREET (BCW com horários; WDW com tempo de espera) ───────────────
+
+export async function getMeetAndGreetSchedule(
+  parkId: number,
+  date: string,
+  timezone = 'America/New_York'
+): Promise<MeetAndGreetSession[]> {
+  const cacheKey = `meet_and_greet:${parkId}:${timezone}:${date}`;
+  const cached = cache.get<MeetAndGreetSession[]>(cacheKey);
+  if (cached) return cached;
+
+  if (parkId === 319) {
+    const query = `
+      SELECT DISTINCT personagem_id, nome, area, periodo_de, periodo_ate
+      FROM \`${MEET_GREET_TABLE}\`
+      WHERE park_id = @parkId AND data_local = @date
+      ORDER BY periodo_de
+    `;
+
+    const [rows] = await bq.query({ query, params: { parkId, date } });
+    const result: MeetAndGreetSession[] = rows.map((r: any) => ({
+      personagem_id: Number(r.personagem_id),
+      nome: String(r.nome),
+      area: r.area ? String(r.area) : 'Outros',
+      periodo_de: String(r.periodo_de.value ?? r.periodo_de),
+      periodo_ate: String(r.periodo_ate.value ?? r.periodo_ate),
+    }));
+
+    cache.set(cacheKey, result, CACHE_TTL.SHOWS);
+    return result;
+  }
+
+  const mgIds = MEET_GREET_IDS_BY_PARK[parkId] ?? [];
+  if (!mgIds.length) {
+    cache.set(cacheKey, [], CACHE_TTL.SHOWS);
+    return [];
+  }
+
+  const isToday = date === getTodayDateInTimezone(timezone);
+
+  const query = isToday
+    ? `
+      WITH ultimo_registro AS (
+        SELECT MAX(timestamp_utc) as max_ts
+        FROM \`${DATASET}\`
+        WHERE park_id = @parkId
+          AND ride_id IN UNNEST(@mgIds)
+          AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @lookback DAY)
+      )
+      SELECT
+        ride_id as personagem_id,
+        ${RIDE_NAME_EXPR} as nome,
+        IFNULL(is_open, false) as is_open,
+        wait_time
+      FROM \`${DATASET}\`, ultimo_registro
+      WHERE park_id = @parkId
+        AND ride_id IN UNNEST(@mgIds)
+        AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @lookback DAY)
+        AND timestamp_utc = ultimo_registro.max_ts
+      ORDER BY nome
+    `
+    : `
+      SELECT
+        ride_id as personagem_id,
+        ${RIDE_NAME_EXPR} as nome,
+        ROUND(AVG(IF(wait_time > 0 AND wait_time <= @maxValid, wait_time, NULL)), 0) as wait_time,
+        COUNTIF(wait_time > 0 AND wait_time <= @maxValid) > 0 as is_open
+      FROM \`${DATASET}\`
+      WHERE park_id = @parkId
+        AND ride_id IN UNNEST(@mgIds)
+        AND ${operatingDayWhereClause(timezone, date)}
+        AND wait_time <= @maxValid
+      GROUP BY personagem_id, nome
+      ORDER BY nome
+    `;
+
+  const [rows] = await bq.query({
+    query,
+    params: {
+      parkId,
+      mgIds,
+      date,
+      lookback: LIVE_LOOKBACK_DAYS,
+      maxValid: MAX_VALID_WAIT_TIME,
+    },
+  });
+
+  const result: MeetAndGreetSession[] = rows.map((r: any) => ({
+    personagem_id: Number(r.personagem_id),
+    nome: String(r.nome),
+    wait_time: r.wait_time != null ? Number(r.wait_time) : 0,
+    is_open: Boolean(r.is_open),
+  }));
+
+  cache.set(cacheKey, result, isToday ? CACHE_TTL.EVOLUTION : CACHE_TTL.SHOWS);
+  return result;
+}
+
 // ─── VALIDAÇÃO / BACKTEST (tabela estática, atualizada mensalmente) ──────────
 
 export async function getBacktestData(parkId: number): Promise<BacktestPoint[]> {
@@ -742,9 +844,6 @@ export async function getBacktestData(parkId: number): Promise<BacktestPoint[]> 
   const cached = cache.get<BacktestPoint[]>(cacheKey);
   if (cached) return cached;
 
-  // Nota: a tabela hoje cobre só o BCW (park_id 319) — se você expandir o
-  // backtest para outros parques, adicione uma coluna park_id na exportação
-  // do gerar_backtest.py e filtre aqui.
   const query = `
     SELECT data_local, name, wait_time_real, wait_time_previsto, mes_referencia, abs_erro
     FROM \`${BACKTEST_TABLE}\`
