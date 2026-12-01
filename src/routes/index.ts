@@ -16,6 +16,7 @@ import {
   getRideHistoricalProfile,
   getParkHistoricalProfile,
   getShowsSchedule,
+  getMeetAndGreetSchedule,
 } from '../services/bigquery.service';
 import { cacheControlFor } from '../cachePolicy';
 
@@ -225,8 +226,7 @@ router.get('/parks/:parkId/historical-profile', async (req, res, next) => {
 });
 
 // ─── GET /parks/:parkId/shows?date=YYYY-MM-DD ────────────────────────────────
-// Grade de horários de shows do dia (só existe pro BCW hoje — outros parques
-// simplesmente devolvem lista vazia, a query já filtra por park_id).
+// Grade de horários de shows do dia (BCW e WDW).
 router.get('/parks/:parkId/shows', async (req, res, next) => {
   const id = parseParkId(req, res);
   if (id === null) return;
@@ -239,6 +239,27 @@ router.get('/parks/:parkId/shows', async (req, res, next) => {
 
   try {
     const data = await getShowsSchedule(id, date);
+    ok(res, data);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── GET /parks/:parkId/meet-and-greet?date=YYYY-MM-DD ───────────────────────
+// Encontros com personagens do dia (BCW com sessões; WDW com tempo de espera).
+router.get('/parks/:parkId/meet-and-greet', async (req, res, next) => {
+  const id = parseParkId(req, res);
+  if (id === null) return;
+
+  const date = req.query.date as string;
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    res.status(400).json({ error: 'INVALID_PARAM', message: 'Parâmetro date deve estar no formato YYYY-MM-DD.' });
+    return;
+  }
+
+  try {
+    const tz = TZ_MAP[id] ?? 'UTC';
+    const data = await getMeetAndGreetSchedule(id, date, tz);
     ok(res, data);
   } catch (err) {
     next(err);
