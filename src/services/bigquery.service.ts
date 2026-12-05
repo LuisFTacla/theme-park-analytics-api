@@ -1,11 +1,11 @@
 // src/services/bigquery.service.ts
-
 import { BigQuery } from '@google-cloud/bigquery';
 import NodeCache from 'node-cache';
 import {
   HourlyAverage, DailyAverage, HeatmapDataPoint, DailyEvolutionPoint,
   DailyRideAverage, ForecastResponse, BacktestPoint,
   RideStats, RideHeatmapHistoryPoint, RideHistoricalProfilePoint, ShowSession,
+  EntertainmentType, ParkHourSlot,
   MAGIC_KINGDOM_MECHANICAL_IDS, EPCOT_MECHANICAL_IDS,
   HOLLYWOOD_STUDIOS_MECHANICAL_IDS,
   ANIMAL_KINGDOM_MECHANICAL_IDS,
@@ -19,19 +19,18 @@ const MECHANICAL_IDS_BY_PARK: Record<number, number[]> = {
   8: ANIMAL_KINGDOM_MECHANICAL_IDS,
 };
 
-// Cache em memória: TTL em segundos
 const cache = new NodeCache();
 const CACHE_TTL = {
-  HOURLY: 3600,      // 1h  — médias históricas
-  DAILY: 3600,        // 1h
-  HEATMAP: 3600,      // 1h
-  EVOLUTION: 120,     // 2min — dados do dia atual mudam com frequência
-  DAILY_BY_RIDE: 3600,   // 1h  — histórico recente por atração (input do forecast)
-  FORECAST: 6 * 3600,    // 6h  — previsão não precisa recalcular a cada request
-  BACKTEST: 24 * 3600,   // 24h — só muda quando gerar_backtest.py é rerodado (mensal)
-  RIDE_STATS: 3600,        // 1h  — média/máxima histórica e do dia, por atração
-  RIDE_HEATMAP_HISTORY: 3600, // 1h — heatmap de uma atração ao longo de vários dias
-  SHOWS: 1800,             // 30min — grade de shows só muda 2x/dia na coleta (10h/12h)
+  HOURLY: 3600,
+  DAILY: 3600,
+  HEATMAP: 3600,
+  EVOLUTION: 120,
+  DAILY_BY_RIDE: 3600,
+  FORECAST: 6 * 3600,
+  BACKTEST: 24 * 3600,
+  RIDE_STATS: 3600,
+  RIDE_HEATMAP_HISTORY: 3600,
+  SHOWS: 1800,
 };
 
 const DATASET = 'theme-park-queue-data.theme_park_queues.historical-data';
@@ -39,32 +38,33 @@ const BACKTEST_TABLE = 'theme-park-queue-data.theme_park_queues.backtest_previso
 const SHOWS_TABLE = 'theme-park-queue-data.theme_park_queues.bcw_shows_schedule';
 const MEET_GREET_TABLE = 'theme-park-queue-data.theme_park_queues.bcw_meet_and_greet_schedule';
 const WDW_SHOWS_TABLE = 'theme-park-queue-data.theme_park_queues.wdw_shows_schedule';
-const WDW_PARK_IDS = new Set([5, 6, 7, 8]);
 
-const MEET_GREET_IDS_BY_PARK: Record<number, number[]> = {
-  5: [6701, 13627],
-  6: [128, 147, 6699, 144, 145, 146, 15395, 6700],
-  7: [6704, 12425, 6703, 15402],
-  8: [17661, 116],
+const DISNEY_PARK_HOURS_TABLE = 'theme-park-queue-data.theme_park_queues.disney_park_hours';
+const DISNEY_ENTERTAINMENT_TABLE = 'theme-park-queue-data.theme_park_queues.disney_entertainment_schedule';
+const DISNEY_CHARACTER_QUEUE_TABLE = 'theme-park-queue-data.theme_park_queues.disney_character_queue';
+const DIM_PARKS_TABLE = 'theme-park-queue-data.theme_park_queues.dim_parks';
+const DIM_RIDES_TABLE = 'theme-park-queue-data.theme_park_queues.dim_rides';
+const DIM_ENTERTAINMENT_TABLE = 'theme-park-queue-data.theme_park_queues.dim_disney_entertainment';
+
+const WDW_PARK_IDS = new Set([5, 6, 7, 8]);
+const DISNEY_QUEUE_TIMES_PARK_IDS = new Set([5, 6, 7, 8, 16, 17]);
+
+const FALLBACK_MOUSETOOLS_PARK_IDS: Record<number, number> = {
+  5: 80007838, // Epcot
+  6: 80007944, // Magic Kingdom Park
+  7: 80007998, // Disney's Hollywood Studios
+  8: 80007823, // Disney's Animal Kingdom Theme Park
+  16: 330339,  // Disneyland Park
+  17: 336894,  // Disney California Adventure Park
 };
 
-// Agregados incrementais do histórico (ver sql/ na raiz da API). As consultas
-// que olham "todos os dias" leem daqui em vez da tabela bruta: alguns MB por
-// consulta em vez de 1-2 GB. Já vêm com o filtro de MAX_VALID_WAIT_TIME, a
-// normalização de RIDE_NAME_EXPR e a hora local de cada parque aplicados.
 const AGG_PROFILE_TABLE = 'theme-park-queue-data.theme_park_queues.agg_perfil_bloco';
 const AGG_DAILY_TABLE = 'theme-park-queue-data.theme_park_queues.agg_media_diaria';
 const AGG_CONTROL_TABLE = 'theme-park-queue-data.theme_park_queues.agg_controle';
 
-/** Faixa de horário (local) considerada nos perfis históricos. */
 const PROFILE_HOURS = { from: 8, to: 22 };
-
-// Endpoint do microsserviço Python de previsão (forecast_service.py)
-// Sem a variável, a previsão fica desligada — evita pagar a query de histórico
-// (getDailyAveragesByRide) só pra depois falhar ao chamar um serviço inexistente.
 const FORECAST_SERVICE_URL = process.env.FORECAST_SERVICE_URL;
 
-// Inicializa o cliente BigQuery a partir de variável de ambiente (JSON em base64 ou path)
 function createBigQueryClient(): BigQuery {
   const credsBase64 = process.env.BQ_CREDENTIALS_BASE64;
 
@@ -76,26 +76,13 @@ function createBigQueryClient(): BigQuery {
     });
   }
 
-  // Fallback: usa GOOGLE_APPLICATION_CREDENTIALS do ambiente
   return new BigQuery();
 }
 
 export const bq = createBigQueryClient();
 
-// Teto de tempo de espera considerado válido — mesmo valor já usado no resto
-// do pipeline pra descartar erros de digitação de operadores (ex: 990 min).
 const MAX_VALID_WAIT_TIME = 300;
-
-// Consideramos que o "dia operacional" começa às 4h da manhã, não à meia-noite
-// — horário em que nenhum parque opera, nem durante Extra Magic Hours da
-// Disney. Sem isso, consultas por "DATE(timestamp_utc) = dia" cortam no meio
-// da operação de parques que fecham depois da meia-noite, e o horário extra
-// de hóspedes de hotel (que pertence à operação da noite ANTERIOR) vaza pro
-// dia seguinte. Precisa ficar em sincronia com OPERATING_DAY_CUTOFF_HOUR no
-// front (theme-park-analytics/src/utils/operatingHours.ts).
 const OPERATING_DAY_START_HOUR = 4;
-
-/** Janela de busca do status ao vivo — folga pra dias em que o parque não abre. */
 const LIVE_LOOKBACK_DAYS = 7;
 
 function getTodayDateInTimezone(timezone: string): string {
@@ -111,14 +98,7 @@ function getTodayDateInTimezone(timezone: string): string {
   }
 }
 
-/**
-- Helper de SQL: alterna entre buscar o "corpo" de um dia (a partir de
-- `OPERATING_DAY_START_HOUR`) e a "cauda" que viraram a madrugada (antes de
-- `OPERATING_DAY_START_HOUR`, mas já no dia seguinte no calendário) — depois
-- ordena os dois trechos de forma contínua, cauda por último.
- */
 function operatingDayWhereClause(timezone: string, date: string): string {
-  // [dia-1, dia+2) em UTC cobre o dia operacional local em qualquer fuso.
   return `(
     timestamp_utc >= TIMESTAMP_SUB(TIMESTAMP('${date}'), INTERVAL 1 DAY)
     AND timestamp_utc < TIMESTAMP_ADD(TIMESTAMP('${date}'), INTERVAL 2 DAY)
@@ -132,18 +112,95 @@ function operatingDayWhereClause(timezone: string, date: string): string {
   )`;
 }
 
-/** Expressão de ordenação contínua (corpo do dia, depois a cauda da madrugada seguinte). */
 function operatingDayOrderBy(minuteColumn: string): string {
   return `MOD(hora * 60 + ${minuteColumn} - ${OPERATING_DAY_START_HOUR} * 60 + 1440, 1440)`;
 }
 
-// Helper para montar a expressão de normalização de nomes
 const RIDE_NAME_EXPR = `
-  CASE 
+  CASE
     WHEN ride_name IN ('Big Tower', 'BIG TOWER', 'big tower') THEN 'Big Drop'
-    ELSE ride_name 
+    ELSE ride_name
   END
 `;
+
+async function resolveParkIds(parkId: number): Promise<number[]> {
+  const cacheKey = `park_ids:${parkId}`;
+  const cached = cache.get<number[]>(cacheKey);
+  if (cached) return cached;
+
+  const ids = new Set<number>([parkId]);
+  if (FALLBACK_MOUSETOOLS_PARK_IDS[parkId] != null) {
+    ids.add(FALLBACK_MOUSETOOLS_PARK_IDS[parkId]);
+  }
+
+  const query = `
+    SELECT DISTINCT queue_times_park_id, mousetools_park_id, canonical_park_id
+    FROM \`${DIM_PARKS_TABLE}\`
+    WHERE queue_times_park_id = @parkId
+       OR mousetools_park_id = @parkId
+       OR canonical_park_id = @parkId
+  `;
+
+  try {
+    const [rows] = await bq.query({ query, params: { parkId } });
+    for (const r of rows as any[]) {
+      if (r.queue_times_park_id != null) ids.add(Number(r.queue_times_park_id));
+      if (r.mousetools_park_id != null) ids.add(Number(r.mousetools_park_id));
+      if (r.canonical_park_id != null) ids.add(Number(r.canonical_park_id));
+    }
+  } catch {
+    // Mantém fallback estático caso dim_parks esteja indisponível
+  }
+
+  const result = [...ids];
+  cache.set(cacheKey, result, CACHE_TTL.BACKTEST);
+  return result;
+}
+
+async function getTrackedRideIdsFromDim(parkId: number): Promise<number[] | null> {
+  const cacheKey = `dim_rides_core:${parkId}`;
+  const cached = cache.get<number[]>(cacheKey);
+  if (cached) return cached;
+
+  const query = `
+    SELECT DISTINCT ride_id
+    FROM \`${DIM_RIDES_TABLE}\`
+    WHERE canonical_park_id = @parkId
+      AND is_tracked_in_core = TRUE
+      AND ride_id IS NOT NULL
+  `;
+
+  try {
+    const [rows] = await bq.query({ query, params: { parkId } });
+    const ids = (rows as any[])
+      .map(r => Number(r.ride_id))
+      .filter(n => !Number.isNaN(n));
+    if (!ids.length) return null;
+    cache.set(cacheKey, ids, CACHE_TTL.HOURLY);
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+function isDisneyPark(parkId: number): boolean {
+  return DISNEY_QUEUE_TIMES_PARK_IDS.has(parkId) || parkId > 10000;
+}
+
+function buildEligibleRideSqlFilter(parkId: number, trackedRideIds?: number[] | null): string {
+  if (Array.isArray(trackedRideIds) && trackedRideIds.length > 0) {
+    return 'AND ride_id IN UNNEST(@trackedRideIds)';
+  }
+
+  const legacyIds = MECHANICAL_IDS_BY_PARK[parkId] ?? [];
+  return legacyIds.length > 0 ? `AND ride_id IN (${legacyIds.join(',')})` : '';
+}
+
+function buildRideFilterParams(trackedRideIds?: number[] | null): Record<string, unknown> {
+  return Array.isArray(trackedRideIds) && trackedRideIds.length > 0
+    ? { trackedRideIds }
+    : {};
+}
 
 // ─── MÉDIAS HORÁRIAS ──────────────────────────────────────────────────────────
 
@@ -155,20 +212,21 @@ export async function getHourlyAverages(
   const cached = cache.get<HourlyAverage[]>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
   const query = `
-    SELECT 
+    SELECT
       ${RIDE_NAME_EXPR} as name,
-      EXTRACT(HOUR FROM DATETIME(timestamp_utc, '${timezone}')) as hora_cheia,
-      AVG(wait_time) as wait_time
+      EXTRACT(HOUR FROM DATETIME(timestamp_utc, @timezone)) as hora_cheia,
+      AVG(COALESCE(wait_time, 0)) as wait_time
     FROM \`${DATASET}\`
-    WHERE park_id = ${parkId}
-      AND wait_time > 0
-      AND EXTRACT(HOUR FROM DATETIME(timestamp_utc, '${timezone}')) BETWEEN 8 AND 22
+    WHERE park_id IN UNNEST(@parkIds)
+      AND COALESCE(wait_time, 0) > 0
+      AND EXTRACT(HOUR FROM DATETIME(timestamp_utc, @timezone)) BETWEEN 8 AND 22
     GROUP BY name, hora_cheia
     ORDER BY name, hora_cheia
   `;
 
-  const [rows] = await bq.query({ query });
+  const [rows] = await bq.query({ query, params: { parkIds, timezone } });
   const result = rows as HourlyAverage[];
   cache.set(cacheKey, result, CACHE_TTL.HOURLY);
   return result;
@@ -184,19 +242,24 @@ export async function getDailyAverages(
   const cached = cache.get<{ data: DailyAverage[]; years: number[] }>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
+
   const query = `
     WITH somas AS (
       SELECT data_local, n_positivos, soma_positivos
       FROM \`${AGG_DAILY_TABLE}\`
-      WHERE park_id = @parkId
+      WHERE park_id IN UNNEST(@parkIds)
       UNION ALL
-      SELECT DATE(timestamp_utc, @timezone), COUNT(*), SUM(wait_time)
+      SELECT DATE(timestamp_utc, @timezone), COUNT(*), SUM(COALESCE(wait_time, 0))
       FROM \`${DATASET}\`
-      WHERE park_id = @parkId
+      WHERE park_id IN UNNEST(@parkIds)
         AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
-        AND timestamp_utc >= (SELECT MAX(processado_ate) FROM \`${AGG_CONTROL_TABLE}\`)
-        AND wait_time > 0
-        AND wait_time <= @maxValid
+        AND timestamp_utc >= COALESCE(
+          (SELECT MAX(processado_ate) FROM \`${AGG_CONTROL_TABLE}\`),
+          TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+        )
+        AND COALESCE(wait_time, 0) > 0
+        AND COALESCE(wait_time, 0) <= @maxValid
       GROUP BY 1
     ),
     filas AS (
@@ -213,7 +276,7 @@ export async function getDailyAverages(
         data_local,
         COUNT(DISTINCT CONCAT(CAST(atracao_id AS STRING), '|', periodo_de, '|', periodo_ate)) as show_sessions
       FROM \`${SHOWS_TABLE}\`
-      WHERE park_id = @parkId
+      WHERE park_id IN UNNEST(@parkIds)
         AND nome != 'Portal da Escuridão'
       GROUP BY data_local
     )
@@ -225,7 +288,7 @@ export async function getDailyAverages(
 
   const [rows] = await bq.query({
     query,
-    params: { parkId, timezone, maxValid: MAX_VALID_WAIT_TIME },
+    params: { parkIds, timezone, maxValid: MAX_VALID_WAIT_TIME },
   });
 
   if (!rows.length) {
@@ -276,37 +339,45 @@ export async function getDailyHeatmapData(
   if (cached) return cached;
 
   const bloco = intervalMinutes;
-
-  const eligibleRideIds = MECHANICAL_IDS_BY_PARK[parkId] ?? [];
-  const rideFilter = eligibleRideIds.length > 0
-    ? `AND ride_id IN (${eligibleRideIds.join(',')})`
-    : '';
+  const parkIds = await resolveParkIds(parkId);
+  const trackedRideIds = await getTrackedRideIdsFromDim(parkId);
+  const rideFilter = buildEligibleRideSqlFilter(parkId, trackedRideIds);
 
   const query = `
     WITH dados_indexados AS (
       SELECT
         ${RIDE_NAME_EXPR} as name,
-        wait_time,
-        EXTRACT(HOUR   FROM DATETIME(timestamp_utc, '${timezone}')) as hora,
-        EXTRACT(MINUTE FROM DATETIME(timestamp_utc, '${timezone}')) as minuto
+        COALESCE(wait_time, 0) as wait_time,
+        EXTRACT(HOUR   FROM DATETIME(timestamp_utc, @timezone)) as hora,
+        EXTRACT(MINUTE FROM DATETIME(timestamp_utc, @timezone)) as minuto
       FROM \`${DATASET}\`
-      WHERE park_id = ${parkId}
+      WHERE park_id IN UNNEST(@parkIds)
         ${rideFilter}
-        AND wait_time > 0
-        AND wait_time <= ${MAX_VALID_WAIT_TIME}
+        AND COALESCE(wait_time, 0) > 0
+        AND COALESCE(wait_time, 0) <= @maxValid
         AND ${operatingDayWhereClause(timezone, date)}
     )
     SELECT
       name,
       hora,
-      DIV(minuto, ${bloco}) * ${bloco} as minuto_bloco,
+      DIV(minuto, @bloco) * @bloco as minuto_bloco,
       ROUND(AVG(wait_time), 0) as wait_time_medio
     FROM dados_indexados
     GROUP BY name, hora, minuto_bloco
     ORDER BY name, ${operatingDayOrderBy('minuto_bloco')}
   `;
 
-  const [rows] = await bq.query({ query });
+  const [rows] = await bq.query({
+    query,
+    params: {
+      parkIds,
+      timezone,
+      bloco,
+      maxValid: MAX_VALID_WAIT_TIME,
+      ...buildRideFilterParams(trackedRideIds),
+    },
+  });
+
   const result = (rows as HeatmapDataPoint[]).map(r => ({
     ...r,
     label_tempo:
@@ -330,32 +401,34 @@ export async function getRideStats(
   const cached = cache.get<RideStats>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
+
   const query = `
     WITH historico AS (
       SELECT
         ROUND(SAFE_DIVIDE(SUM(soma_positivos), SUM(n_positivos)), 0) as historical_avg,
         MAX(max_valido) as historical_max
       FROM \`${AGG_PROFILE_TABLE}\`
-      WHERE park_id = @parkId AND ride_name = @rideName
+      WHERE park_id IN UNNEST(@parkIds) AND ride_name = @rideName
     ),
     dia AS (
       SELECT
-        ROUND(AVG(IF(wait_time > 0, wait_time, NULL)), 0) as daily_avg,
-        MAX(wait_time) as daily_max
+        ROUND(AVG(IF(COALESCE(wait_time, 0) > 0, COALESCE(wait_time, 0), NULL)), 0) as daily_avg,
+        MAX(COALESCE(wait_time, 0)) as daily_max
       FROM \`${DATASET}\`
-      WHERE park_id = @parkId
+      WHERE park_id IN UNNEST(@parkIds)
         AND (${RIDE_NAME_EXPR}) = @rideName
         AND timestamp_utc >= TIMESTAMP_SUB(TIMESTAMP(@date), INTERVAL 1 DAY)
         AND timestamp_utc < TIMESTAMP_ADD(TIMESTAMP(@date), INTERVAL 2 DAY)
         AND DATE(timestamp_utc, @timezone) = @date
-        AND wait_time <= @maxValid
+        AND COALESCE(wait_time, 0) <= @maxValid
     )
     SELECT * FROM historico CROSS JOIN dia
   `;
 
   const [rows] = await bq.query({
     query,
-    params: { parkId, timezone, date, rideName, maxValid: MAX_VALID_WAIT_TIME },
+    params: { parkIds, timezone, date, rideName, maxValid: MAX_VALID_WAIT_TIME },
   });
 
   const row = rows[0] ?? {};
@@ -384,15 +457,17 @@ export async function getRideHeatmapHistory(
   const cached = cache.get<RideHeatmapHistoryPoint[]>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
+
   const query = `
     WITH dados_indexados AS (
       SELECT
         DATE(timestamp_utc, @timezone) as data_local,
-        wait_time,
+        COALESCE(wait_time, 0) as wait_time,
         EXTRACT(HOUR   FROM DATETIME(timestamp_utc, @timezone)) as hora,
         EXTRACT(MINUTE FROM DATETIME(timestamp_utc, @timezone)) as minuto
       FROM \`${DATASET}\`
-      WHERE park_id = @parkId
+      WHERE park_id IN UNNEST(@parkIds)
         AND (${RIDE_NAME_EXPR}) = @rideName
         AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days + 1 DAY)
         AND DATE(timestamp_utc, @timezone) >= DATE_SUB(CURRENT_DATE(@timezone), INTERVAL @days DAY)
@@ -410,7 +485,7 @@ export async function getRideHeatmapHistory(
 
   const [rows] = await bq.query({
     query,
-    params: { parkId, timezone, rideName, days, bloco: intervalMinutes },
+    params: { parkIds, timezone, rideName, days, bloco: intervalMinutes },
   });
 
   const result: RideHeatmapHistoryPoint[] = (rows as any[]).map(r => ({
@@ -436,10 +511,11 @@ export async function getRideHistoricalProfile(
   const cached = cache.get<RideHistoricalProfilePoint[]>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
   const result = await queryHistoricalProfile(
     'n_positivos', 'soma_positivos',
-    'park_id = @parkId AND ride_name = @rideName',
-    { parkId, rideName, bloco: intervalMinutes },
+    'park_id IN UNNEST(@parkIds) AND ride_name = @rideName',
+    { parkIds, rideName, bloco: intervalMinutes },
   );
   cache.set(cacheKey, result, CACHE_TTL.RIDE_STATS);
   return result;
@@ -484,21 +560,35 @@ export async function getDailyEvolution(
   const cached = cache.get<DailyEvolutionPoint[]>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
+  const trackedRideIds = await getTrackedRideIdsFromDim(parkId);
+  const rideFilter = buildEligibleRideSqlFilter(parkId, trackedRideIds);
+
   const query = `
     SELECT
-      EXTRACT(HOUR   FROM DATETIME(timestamp_utc, '${timezone}')) as hora,
-      EXTRACT(MINUTE FROM DATETIME(timestamp_utc, '${timezone}')) as minuto,
-      AVG(wait_time) as wait_time
+      EXTRACT(HOUR   FROM DATETIME(timestamp_utc, @timezone)) as hora,
+      EXTRACT(MINUTE FROM DATETIME(timestamp_utc, @timezone)) as minuto,
+      AVG(COALESCE(wait_time, 0)) as wait_time
     FROM \`${DATASET}\`
-    WHERE park_id = ${parkId}
-      AND wait_time > 0
-      AND wait_time <= ${MAX_VALID_WAIT_TIME}
+    WHERE park_id IN UNNEST(@parkIds)
+      ${rideFilter}
+      AND COALESCE(wait_time, 0) > 0
+      AND COALESCE(wait_time, 0) <= @maxValid
       AND ${operatingDayWhereClause(timezone, date)}
     GROUP BY hora, minuto
     ORDER BY ${operatingDayOrderBy('minuto')}
   `;
 
-  const [rows] = await bq.query({ query });
+  const [rows] = await bq.query({
+    query,
+    params: {
+      parkIds,
+      timezone,
+      maxValid: MAX_VALID_WAIT_TIME,
+      ...buildRideFilterParams(trackedRideIds),
+    },
+  });
+
   const result: DailyEvolutionPoint[] = (rows as any[]).map(r => ({
     horario: String(r.hora).padStart(2, '0') + ':' + String(r.minuto).padStart(2, '0'),
     wait_time: Number(r.wait_time),
@@ -519,10 +609,11 @@ export async function getParkHistoricalProfile(
   const cached = cache.get<RideHistoricalProfilePoint[]>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
   const result = await queryHistoricalProfile(
     'n_validos', 'soma_validos',
-    'park_id = @parkId',
-    { parkId, bloco: intervalMinutes },
+    'park_id IN UNNEST(@parkIds)',
+    { parkIds, bloco: intervalMinutes },
   );
   cache.set(cacheKey, result, CACHE_TTL.RIDE_STATS);
   return result;
@@ -535,39 +626,73 @@ export async function getLiveFromBigQuery(parkId: number): Promise<any[]> {
   const cached = cache.get<any[]>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
+  const trackedRideIds = await getTrackedRideIdsFromDim(parkId);
+  const rideFilter = buildEligibleRideSqlFilter(parkId, trackedRideIds);
+  const filterParams = buildRideFilterParams(trackedRideIds);
+
   const query = `
-    WITH ultimo_registro AS (
-      SELECT MAX(timestamp_utc) as max_ts
+    WITH recentes AS (
+      SELECT
+        ride_id as id,
+        ${RIDE_NAME_EXPR} as name,
+        IFNULL(is_open, false) as is_open,
+        COALESCE(wait_time, 0) as wait_time,
+        timestamp_utc,
+        ROW_NUMBER() OVER (
+          PARTITION BY ride_id, ${RIDE_NAME_EXPR}
+          ORDER BY timestamp_utc DESC
+        ) as rn
       FROM \`${DATASET}\`
-      WHERE park_id = ${parkId}
-        AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${LIVE_LOOKBACK_DAYS} DAY)
+      WHERE park_id IN UNNEST(@parkIds)
+        ${rideFilter}
+        AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 HOUR)
     )
-    SELECT 
-      ride_id as id,
-      ${RIDE_NAME_EXPR} as name,
-      IFNULL(is_open, true) as is_open, 
-      wait_time
-    FROM \`${DATASET}\`, ultimo_registro
-    WHERE park_id = ${parkId}
-      AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${LIVE_LOOKBACK_DAYS} DAY)
-      AND timestamp_utc = ultimo_registro.max_ts
+    SELECT id, name, is_open, wait_time
+    FROM recentes
+    WHERE rn = 1
     ORDER BY name
   `;
 
-  const [rows] = await bq.query({ query });
+  let [rows] = await bq.query({ query, params: { parkIds, ...filterParams } });
 
-  const result = rows
-    .map(r => ({
-      id: Number(r.id),
-      name: String(r.name),
-      is_open: Boolean(r.is_open),
-      wait_time: Number(r.wait_time)
-    }))
-    .filter(ride => {
-      const allowedIds = MECHANICAL_IDS_BY_PARK[parkId];
-      if (!allowedIds || allowedIds.length === 0) return true;
-      return allowedIds.includes(ride.id);
-    });
+  if (!rows.length) {
+    const fallbackQuery = `
+      WITH ultimo_registro AS (
+        SELECT MAX(timestamp_utc) as max_ts
+        FROM \`${DATASET}\`
+        WHERE park_id IN UNNEST(@parkIds)
+          AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${LIVE_LOOKBACK_DAYS} DAY)
+      ),
+      ultimas_por_atracao AS (
+        SELECT
+          ride_id as id,
+          ${RIDE_NAME_EXPR} as name,
+          IFNULL(is_open, false) as is_open,
+          COALESCE(wait_time, 0) as wait_time,
+          ROW_NUMBER() OVER (
+            PARTITION BY ride_id, ${RIDE_NAME_EXPR}
+            ORDER BY timestamp_utc DESC
+          ) as rn
+        FROM \`${DATASET}\`, ultimo_registro
+        WHERE park_id IN UNNEST(@parkIds)
+          ${rideFilter}
+          AND timestamp_utc >= TIMESTAMP_SUB(ultimo_registro.max_ts, INTERVAL 1 HOUR)
+      )
+      SELECT id, name, is_open, wait_time
+      FROM ultimas_por_atracao
+      WHERE rn = 1
+      ORDER BY name
+    `;
+    [rows] = await bq.query({ query: fallbackQuery, params: { parkIds, ...filterParams } });
+  }
+
+  const result = rows.map(r => ({
+    id: Number(r.id),
+    name: String(r.name),
+    is_open: Boolean(r.is_open),
+    wait_time: Number(r.wait_time ?? 0),
+  }));
 
   cache.set(cacheKey, result, CACHE_TTL.EVOLUTION);
   return result;
@@ -584,23 +709,25 @@ export async function getDailyAveragesByRide(
   const cached = cache.get<DailyRideAverage[]>(cacheKey);
   if (cached) return cached;
 
+  const parkIds = await resolveParkIds(parkId);
+
   const query = `
     SELECT
       ${RIDE_NAME_EXPR} as name,
-      DATE(timestamp_utc, '${timezone}') as data_local,
-      AVG(wait_time) as avg_wait_time,
+      DATE(timestamp_utc, @timezone) as data_local,
+      AVG(COALESCE(wait_time, 0)) as avg_wait_time,
       COUNT(*) as n_leituras
     FROM \`${DATASET}\`
-    WHERE park_id = ${parkId}
-      AND wait_time > 0
+    WHERE park_id IN UNNEST(@parkIds)
+      AND COALESCE(wait_time, 0) > 0
       AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${lookbackDays + 1} DAY)
-      AND DATE(timestamp_utc, '${timezone}') >= DATE_SUB(CURRENT_DATE('${timezone}'), INTERVAL ${lookbackDays} DAY)
+      AND DATE(timestamp_utc, @timezone) >= DATE_SUB(CURRENT_DATE(@timezone), INTERVAL ${lookbackDays} DAY)
     GROUP BY name, data_local
     HAVING n_leituras >= 20
     ORDER BY data_local
   `;
 
-  const [rows] = await bq.query({ query });
+  const [rows] = await bq.query({ query, params: { parkIds, timezone } });
   const result: DailyRideAverage[] = rows.map((r: any) => ({
     name: String(r.name),
     data_local: typeof r.data_local === 'object' ? r.data_local.value : String(r.data_local),
@@ -694,7 +821,75 @@ export async function getForecastCalendarDays(
   return result;
 }
 
-// ─── HORÁRIOS DE SHOWS (BCW e WDW) ──────────────────────────────────────────
+// ─── HORÁRIOS OFICIAIS DO PARQUE (disney_park_hours) ────────────────────────
+
+export async function getParkHours(
+  parkId: number,
+  date: string,
+  fallbackTimezone = 'America/New_York'
+): Promise<ParkHourSlot[]> {
+  const cacheKey = `park_hours:${parkId}:${date}`;
+  const cached = cache.get<ParkHourSlot[]>(cacheKey);
+  if (cached) return cached;
+
+  const parkIds = await resolveParkIds(parkId);
+
+  const query = `
+    WITH ultima_coleta AS (
+      SELECT MAX(collected_at) AS max_collected_at
+      FROM \`${DISNEY_PARK_HOURS_TABLE}\`
+      WHERE park_id IN UNNEST(@parkIds)
+        AND schedule_date = @date
+    )
+    SELECT
+      h.schedule_type,
+      h.schedule_date,
+      COALESCE(h.timezone, @fallbackTimezone) AS timezone,
+      h.resort_id,
+      FORMAT_TIME('%H:%M:%S', TIME(h.start_utc, COALESCE(h.timezone, @fallbackTimezone))) AS start_local,
+      FORMAT_TIME('%H:%M:%S', TIME(h.end_utc, COALESCE(h.timezone, @fallbackTimezone))) AS end_local,
+      h.start_utc,
+      h.end_utc
+    FROM \`${DISNEY_PARK_HOURS_TABLE}\` h
+    INNER JOIN ultima_coleta u
+      ON h.collected_at = u.max_collected_at
+    WHERE h.park_id IN UNNEST(@parkIds)
+      AND h.schedule_date = @date
+      AND h.start_utc IS NOT NULL
+      AND h.end_utc IS NOT NULL
+    ORDER BY h.start_utc, h.schedule_type
+  `;
+
+  const [rows] = await bq.query({
+    query,
+    params: { parkIds, date, fallbackTimezone },
+  });
+
+  const result: ParkHourSlot[] = (rows as any[]).map(r => ({
+    schedule_type: String(r.schedule_type ?? 'Operating'),
+    schedule_date: typeof r.schedule_date === 'object' ? r.schedule_date.value : String(r.schedule_date),
+    timezone: String(r.timezone ?? fallbackTimezone),
+    resort_id: r.resort_id != null ? String(r.resort_id) : null,
+    start_local: String(r.start_local ?? ''),
+    end_local: String(r.end_local ?? ''),
+    start_utc: typeof r.start_utc === 'object' ? r.start_utc.value : String(r.start_utc),
+    end_utc: typeof r.end_utc === 'object' ? r.end_utc.value : String(r.end_utc),
+  }));
+
+  const isToday = date === getTodayDateInTimezone(fallbackTimezone);
+  cache.set(cacheKey, result, isToday ? CACHE_TTL.SHOWS : CACHE_TTL.BACKTEST);
+  return result;
+}
+
+// ─── HORÁRIOS DE SHOWS (BCW e Disney) ───────────────────────────────────────
+
+function normalizeEntertainmentType(rawType: unknown): EntertainmentType {
+  const val = String(rawType ?? '').trim();
+  if (val === 'nighttime_spectacular' || val === 'parade' || val === 'spot_show') {
+    return val;
+  }
+  return 'spot_show';
+}
 
 export async function getShowsSchedule(
   parkId: number,
@@ -708,38 +903,98 @@ export async function getShowsSchedule(
 
   if (parkId === 319) {
     const query = `
-      SELECT DISTINCT atracao_id, nome, periodo_de, periodo_ate
+      SELECT DISTINCT atracao_id, nome, periodo_de, periodo_ate, 'spot_show' AS entertainment_type
       FROM \`${SHOWS_TABLE}\`
       WHERE park_id = @parkId AND data_local = @date
       ORDER BY periodo_de
     `;
     [rows] = await bq.query({ query, params: { parkId, date } });
-  } else if (WDW_PARK_IDS.has(parkId)) {
+  } else if (isDisneyPark(parkId)) {
+    const parkIds = await resolveParkIds(parkId);
     const query = `
+      WITH ultima_coleta AS (
+        SELECT MAX(collected_at) AS max_collected_at
+        FROM \`${DISNEY_ENTERTAINMENT_TABLE}\`
+        WHERE park_id IN UNNEST(@parkIds)
+          AND schedule_date = @date
+      ),
+      park_map AS (
+        SELECT DISTINCT
+          COALESCE(canonical_park_id, queue_times_park_id, mousetools_park_id) AS canonical_id,
+          id_ref
+        FROM \`${DIM_PARKS_TABLE}\`,
+        UNNEST([queue_times_park_id, mousetools_park_id, canonical_park_id]) AS id_ref
+        WHERE id_ref IS NOT NULL
+      )
       SELECT DISTINCT
-        MOD(ABS(FARM_FINGERPRINT(CONCAT(CAST(park_id AS STRING), ':', nome))), 2147483647) as atracao_id,
-        nome,
-        periodo_de,
-        periodo_ate
-      FROM \`${WDW_SHOWS_TABLE}\`
-      WHERE park_id = @parkId AND data_local = @date
-      ORDER BY periodo_de
+        COALESCE(
+          e.entity_id,
+          MOD(ABS(FARM_FINGERPRINT(CONCAT(CAST(e.park_id AS STRING), ':', e.entity_name))), 2147483647)
+        ) AS atracao_id,
+        e.entity_name AS nome,
+        FORMAT_TIME('%H:%M:%S', TIME(e.start_utc, COALESCE(e.timezone, 'America/New_York'))) AS periodo_de,
+        FORMAT_TIME('%H:%M:%S', TIME(e.end_utc, COALESCE(e.timezone, 'America/New_York'))) AS periodo_ate,
+        COALESCE(
+          d.entertainment_type,
+          CASE
+            WHEN REGEXP_CONTAINS(LOWER(e.entity_name), r'(parade|cavalcade|procession|march)') THEN 'parade'
+            WHEN REGEXP_CONTAINS(LOWER(e.entity_name), r'(fireworks|fantasmic|world of color|luminous|happily ever after|projection|nighttime)')
+              OR EXTRACT(HOUR FROM TIME(e.start_utc, COALESCE(e.timezone, 'America/New_York'))) >= 20 THEN 'nighttime_spectacular'
+            ELSE 'spot_show'
+          END
+        ) AS entertainment_type
+      FROM \`${DISNEY_ENTERTAINMENT_TABLE}\` e
+      INNER JOIN ultima_coleta u
+        ON e.collected_at = u.max_collected_at
+      LEFT JOIN park_map pm
+        ON pm.id_ref = e.park_id
+      LEFT JOIN \`${DIM_ENTERTAINMENT_TABLE}\` d
+        ON d.canonical_park_id = COALESCE(pm.canonical_id, e.park_id)
+        AND d.entity_name = e.entity_name
+      WHERE e.park_id IN UNNEST(@parkIds)
+        AND e.schedule_date = @date
+        AND e.entity_name IS NOT NULL
+        AND e.start_utc IS NOT NULL
+        AND e.end_utc IS NOT NULL
+        AND COALESCE(d.entertainment_type, '') != 'exclude'
+        AND COALESCE(d.is_visible_in_shows, TRUE) = TRUE
+        AND LOWER(COALESCE(e.category, '')) != 'character'
+        AND e.entity_name NOT LIKE 'Meet %'
+        AND e.entity_name NOT LIKE 'Greet %'
+        AND e.entity_name NOT LIKE '%Santa Claus%'
+      ORDER BY periodo_de, nome
     `;
-    [rows] = await bq.query({ query, params: { parkId, date } });
+    [rows] = await bq.query({ query, params: { parkIds, date } });
+
+    if (!rows.length && WDW_PARK_IDS.has(parkId)) {
+      const legacyQuery = `
+        SELECT DISTINCT
+          MOD(ABS(FARM_FINGERPRINT(CONCAT(CAST(park_id AS STRING), ':', nome))), 2147483647) as atracao_id,
+          nome,
+          periodo_de,
+          periodo_ate,
+          'spot_show' AS entertainment_type
+        FROM \`${WDW_SHOWS_TABLE}\`
+        WHERE park_id = @parkId AND data_local = @date
+        ORDER BY periodo_de
+      `;
+      [rows] = await bq.query({ query: legacyQuery, params: { parkId, date } });
+    }
   }
 
   const result: ShowSession[] = rows.map((r: any) => ({
     atracao_id: Number(r.atracao_id),
     nome: String(r.nome),
-    periodo_de: String(r.periodo_de.value ?? r.periodo_de),
-    periodo_ate: String(r.periodo_ate.value ?? r.periodo_ate),
+    periodo_de: String(r.periodo_de?.value ?? r.periodo_de ?? ''),
+    periodo_ate: String(r.periodo_ate?.value ?? r.periodo_ate ?? ''),
+    entertainment_type: normalizeEntertainmentType(r.entertainment_type),
   }));
 
   cache.set(cacheKey, result, CACHE_TTL.SHOWS);
   return result;
 }
 
-// ─── MEET & GREET (BCW com horários; WDW com tempo de espera) ───────────────
+// ─── MEET & GREET (BCW com horários; Disney com fila em disney_character_queue)
 
 export async function getMeetAndGreetSchedule(
   parkId: number,
@@ -771,70 +1026,71 @@ export async function getMeetAndGreetSchedule(
     return result;
   }
 
-  const mgIds = MEET_GREET_IDS_BY_PARK[parkId] ?? [];
-  if (!mgIds.length) {
-    cache.set(cacheKey, [], CACHE_TTL.SHOWS);
-    return [];
+  if (isDisneyPark(parkId)) {
+    const parkIds = await resolveParkIds(parkId);
+    const isToday = date === getTodayDateInTimezone(timezone);
+
+    const query = isToday
+      ? `
+        WITH ultima_coleta AS (
+          SELECT MAX(collected_at) AS max_collected_at
+          FROM \`${DISNEY_CHARACTER_QUEUE_TABLE}\`
+          WHERE park_id IN UNNEST(@parkIds)
+            AND DATE(COALESCE(last_updated_utc, collected_at), @timezone) = @date
+        )
+        SELECT
+          c.entity_id AS personagem_id,
+          c.entity_name AS nome,
+          COALESCE(c.land_name, 'Outros') AS area,
+          COALESCE(c.standby_minutes, 0) AS wait_time,
+          (UPPER(COALESCE(c.status, '')) IN ('OPERATING', 'OPEN', 'ACTIVE')) AS is_open
+        FROM \`${DISNEY_CHARACTER_QUEUE_TABLE}\` c
+        INNER JOIN ultima_coleta u
+          ON c.collected_at = u.max_collected_at
+        WHERE c.park_id IN UNNEST(@parkIds)
+          AND DATE(COALESCE(c.last_updated_utc, c.collected_at), @timezone) = @date
+          AND c.entity_name IS NOT NULL
+        ORDER BY nome
+      `
+      : `
+        SELECT
+          entity_id AS personagem_id,
+          entity_name AS nome,
+          COALESCE(ANY_VALUE(land_name), 'Outros') AS area,
+          ROUND(AVG(IF(COALESCE(standby_minutes, 0) > 0 AND COALESCE(standby_minutes, 0) <= @maxValid, COALESCE(standby_minutes, 0), NULL)), 0) AS wait_time,
+          COUNTIF(COALESCE(standby_minutes, 0) > 0 AND COALESCE(standby_minutes, 0) <= @maxValid) > 0 AS is_open
+        FROM \`${DISNEY_CHARACTER_QUEUE_TABLE}\`
+        WHERE park_id IN UNNEST(@parkIds)
+          AND DATE(COALESCE(last_updated_utc, collected_at), @timezone) = @date
+          AND entity_name IS NOT NULL
+          AND (standby_minutes IS NULL OR standby_minutes <= @maxValid)
+        GROUP BY personagem_id, nome
+        ORDER BY nome
+      `;
+
+    const [rows] = await bq.query({
+      query,
+      params: {
+        parkIds,
+        date,
+        timezone,
+        maxValid: MAX_VALID_WAIT_TIME,
+      },
+    });
+
+    const result: MeetAndGreetSession[] = rows.map((r: any) => ({
+      personagem_id: Number(r.personagem_id),
+      nome: String(r.nome),
+      area: r.area ? String(r.area) : 'Outros',
+      wait_time: r.wait_time != null ? Number(r.wait_time) : 0,
+      is_open: Boolean(r.is_open),
+    }));
+
+    cache.set(cacheKey, result, isToday ? CACHE_TTL.EVOLUTION : CACHE_TTL.SHOWS);
+    return result;
   }
 
-  const isToday = date === getTodayDateInTimezone(timezone);
-
-  const query = isToday
-    ? `
-      WITH ultimo_registro AS (
-        SELECT MAX(timestamp_utc) as max_ts
-        FROM \`${DATASET}\`
-        WHERE park_id = @parkId
-          AND ride_id IN UNNEST(@mgIds)
-          AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @lookback DAY)
-      )
-      SELECT
-        ride_id as personagem_id,
-        ${RIDE_NAME_EXPR} as nome,
-        IFNULL(is_open, false) as is_open,
-        wait_time
-      FROM \`${DATASET}\`, ultimo_registro
-      WHERE park_id = @parkId
-        AND ride_id IN UNNEST(@mgIds)
-        AND timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @lookback DAY)
-        AND timestamp_utc = ultimo_registro.max_ts
-      ORDER BY nome
-    `
-    : `
-      SELECT
-        ride_id as personagem_id,
-        ${RIDE_NAME_EXPR} as nome,
-        ROUND(AVG(IF(wait_time > 0 AND wait_time <= @maxValid, wait_time, NULL)), 0) as wait_time,
-        COUNTIF(wait_time > 0 AND wait_time <= @maxValid) > 0 as is_open
-      FROM \`${DATASET}\`
-      WHERE park_id = @parkId
-        AND ride_id IN UNNEST(@mgIds)
-        AND ${operatingDayWhereClause(timezone, date)}
-        AND wait_time <= @maxValid
-      GROUP BY personagem_id, nome
-      ORDER BY nome
-    `;
-
-  const [rows] = await bq.query({
-    query,
-    params: {
-      parkId,
-      mgIds,
-      date,
-      lookback: LIVE_LOOKBACK_DAYS,
-      maxValid: MAX_VALID_WAIT_TIME,
-    },
-  });
-
-  const result: MeetAndGreetSession[] = rows.map((r: any) => ({
-    personagem_id: Number(r.personagem_id),
-    nome: String(r.nome),
-    wait_time: r.wait_time != null ? Number(r.wait_time) : 0,
-    is_open: Boolean(r.is_open),
-  }));
-
-  cache.set(cacheKey, result, isToday ? CACHE_TTL.EVOLUTION : CACHE_TTL.SHOWS);
-  return result;
+  return [];
 }
 
 // ─── VALIDAÇÃO / BACKTEST (tabela estática, atualizada mensalmente) ──────────
