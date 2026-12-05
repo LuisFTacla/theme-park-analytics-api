@@ -1,3 +1,4 @@
+// src/routes/analytics.ts
 import { Router } from 'express';
 import geoip from 'geoip-lite';
 import { bq } from '../services/bigquery.service';

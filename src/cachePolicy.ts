@@ -1,3 +1,5 @@
+// src/cachePolicy.ts
+
 // Cabeçalho Cache-Control das respostas de sucesso.
 //
 // O front chama a API pelo próprio domínio na Vercel (rewrite /api/* -> Render),
@@ -38,6 +40,7 @@ const DATED_ROUTES = new Set([
   '/parks/:parkId/evolution',
   '/parks/:parkId/shows',
   '/parks/:parkId/rides/stats',
+  '/parks/:parkId/hours'
 ]);
 
 const FIXED_ROUTES: Record<string, CacheTimes> = {

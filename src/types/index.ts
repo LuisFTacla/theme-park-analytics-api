@@ -1,4 +1,5 @@
 // src/types/index.ts
+export type EntertainmentType = 'nighttime_spectacular' | 'parade' | 'spot_show';
 
 export interface Park {
   park_id: number;
@@ -9,6 +10,13 @@ export interface HourlyAverage {
   name: string;
   hora_cheia: number;
   wait_time: number;
+}
+
+export interface EvolutionPoint {
+  label_tempo: string;
+  minuto_dia: number;
+  wait_time_medio: number;
+  rides_abertas: number;
 }
 
 export interface DailyAverage {
@@ -65,6 +73,7 @@ export interface ShowSession {
   nome: string;
   periodo_de: string;  // "HH:MM:SS"
   periodo_ate: string; // "HH:MM:SS"
+  entertainment_type?: EntertainmentType
 }
 
 export interface MeetAndGreetSession {
@@ -75,6 +84,19 @@ export interface MeetAndGreetSession {
   periodo_ate?: string; // "HH:MM:SS" (ex: BCW)
   wait_time?: number;   // minutos de fila (ex: WDW / Queue-Times)
   is_open?: boolean;    // status ao vivo/dia (ex: WDW / Queue-Times)
+}
+
+// ─── Horários oficiais do parque (disney_park_hours) ────────────────────────
+
+export interface ParkHourSlot {
+  schedule_type: string;   // ex: 'Operating', 'Early Entry', 'Special Ticketed Event'
+  schedule_date: string;   // 'YYYY-MM-DD'
+  timezone: string;        // ex: 'America/New_York', 'America/Los_Angeles'
+  resort_id?: string | null;
+  start_local: string;     // 'HH:MM:SS' no timezone do parque
+  end_local: string;       // 'HH:MM:SS' no timezone do parque
+  start_utc: string;
+  end_utc: string;
 }
 
 export const EPCOT_MEET_GREET_IDS = [6701, 13627];

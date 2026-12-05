@@ -17,6 +17,7 @@ import {
   getParkHistoricalProfile,
   getShowsSchedule,
   getMeetAndGreetSchedule,
+  getParkHours,
 } from '../services/bigquery.service';
 import { cacheControlFor } from '../cachePolicy';
 
@@ -336,6 +337,27 @@ router.get('/parks/:parkId/backtest', async (req, res, next) => {
 
 router.get('/health', (_req: Request, res: Response) => {
   res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// ─── GET /parks/:parkId/hours?date=YYYY-MM-DD ─────────────────────────────────
+// Horários oficiais do parque no dia (Operating, Early Entry, Special Ticketed Event, etc.).
+router.get('/parks/:parkId/hours', async (req, res, next) => {
+  const id = parseParkId(req, res);
+  if (id === null) return;
+
+  const date = req.query.date as string;
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    res.status(400).json({ error: 'INVALID_PARAM', message: 'Parâmetro date deve estar no formato YYYY-MM-DD.' });
+    return;
+  }
+
+  try {
+    const tz = TZ_MAP[id] ?? 'America/New_York';
+    const data = await getParkHours(id, date, tz);
+    ok(res, data);
+  } catch (err) {
+    next(err);
+  }
 });
 
 export default router;
