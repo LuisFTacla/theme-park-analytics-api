@@ -5,7 +5,7 @@ import {
   HourlyAverage, DailyAverage, HeatmapDataPoint, DailyEvolutionPoint,
   DailyRideAverage, ForecastResponse, BacktestPoint,
   RideStats, RideHeatmapHistoryPoint, RideHistoricalProfilePoint, ShowSession,
-  EntertainmentType, ParkHourSlot,
+  EntertainmentType, ParkHourSlot, ParkDataSource, ParkFeatures,
   MAGIC_KINGDOM_MECHANICAL_IDS, EPCOT_MECHANICAL_IDS,
   HOLLYWOOD_STUDIOS_MECHANICAL_IDS,
   ANIMAL_KINGDOM_MECHANICAL_IDS,
@@ -46,8 +46,16 @@ const DIM_PARKS_TABLE = 'theme-park-queue-data.theme_park_queues.dim_parks';
 const DIM_RIDES_TABLE = 'theme-park-queue-data.theme_park_queues.dim_rides';
 const DIM_ENTERTAINMENT_TABLE = 'theme-park-queue-data.theme_park_queues.dim_disney_entertainment';
 
+// ThemeParks.wiki (coletor themeparks_wiki): horários de parque e agenda de shows.
+// As views já entregam o snapshot vigente (full_day = último do dia; upcoming_only = união).
+const WIKI_PARK_HOURS_VIEW = 'theme-park-queue-data.theme_park_queues.v_wiki_park_hours';
+const WIKI_ENTERTAINMENT_VIEW = 'theme-park-queue-data.theme_park_queues.v_wiki_entertainment_schedule';
+const DIM_WIKI_ENTITIES_TABLE = 'theme-park-queue-data.theme_park_queues.dim_wiki_entities';
+
 const WDW_PARK_IDS = new Set([5, 6, 7, 8]);
 const DISNEY_QUEUE_TIMES_PARK_IDS = new Set([5, 6, 7, 8, 16, 17]);
+// Parques cujos horários/shows vêm do ThemeParks.wiki (park_id = id canônico do Queue-Times).
+const WIKI_PARK_IDS = new Set([4, 9, 15, 21, 24, 28, 32, 61, 64, 65, 66, 334]);
 
 const FALLBACK_MOUSETOOLS_PARK_IDS: Record<number, number> = {
   5: 80007838, // Epcot
@@ -187,6 +195,31 @@ function isDisneyPark(parkId: number): boolean {
   return DISNEY_QUEUE_TIMES_PARK_IDS.has(parkId) || parkId > 10000;
 }
 
+/** Fonte de horários/shows/meet & greet de cada parque (único lugar que decide isso). */
+function getParkSource(parkId: number): ParkDataSource {
+  if (parkId === 319) return 'bcw';
+  if (WIKI_PARK_IDS.has(parkId)) return 'wiki';
+  if (isDisneyPark(parkId)) return 'disney';
+  return 'none';
+}
+
+export function getParkFeatures(parkId: number): ParkFeatures {
+  const source = getParkSource(parkId);
+  switch (source) {
+    case 'bcw':
+      return { source, meet_and_greet: 'sessions', show_sections: false, has_hours: false };
+    case 'wiki':
+      return { source, meet_and_greet: 'sessions', show_sections: true, has_hours: true };
+    case 'disney':
+      return { source, meet_and_greet: 'queue', show_sections: true, has_hours: true };
+    default:
+      return { source, meet_and_greet: 'none', show_sections: false, has_hours: false };
+  }
+}
+
+/** Id numérico estável a partir do UUID do wiki (o front espera atracao_id/personagem_id number). */
+const WIKI_NUMERIC_ID_SQL = `MOD(ABS(FARM_FINGERPRINT(entity_id)), 2147483647)`;
+
 function buildEligibleRideSqlFilter(parkId: number, trackedRideIds?: number[] | null): string {
   if (Array.isArray(trackedRideIds) && trackedRideIds.length > 0) {
     return 'AND ride_id IN UNNEST(@trackedRideIds)';
@@ -272,12 +305,26 @@ export async function getDailyAverages(
       HAVING SUM(n_positivos) > 0
     ),
     sessoes AS (
-      SELECT
-        data_local,
-        COUNT(DISTINCT CONCAT(CAST(atracao_id AS STRING), '|', periodo_de, '|', periodo_ate)) as show_sessions
-      FROM \`${SHOWS_TABLE}\`
-      WHERE park_id IN UNNEST(@parkIds)
-        AND nome != 'Portal da Escuridão'
+      SELECT data_local, COUNT(DISTINCT sessao) AS show_sessions
+      FROM (
+        SELECT
+          data_local,
+          CONCAT(CAST(atracao_id AS STRING), '|', periodo_de, '|', periodo_ate) AS sessao
+        FROM \`${SHOWS_TABLE}\`
+        WHERE park_id IN UNNEST(@parkIds)
+          AND nome != 'Portal da Escuridão'
+        UNION ALL
+        SELECT
+          e.schedule_date AS data_local,
+          CONCAT(e.entity_id, '|', CAST(e.start_utc AS STRING)) AS sessao
+        FROM \`${WIKI_ENTERTAINMENT_VIEW}\` e
+        LEFT JOIN \`${DIM_WIKI_ENTITIES_TABLE}\` d
+          ON d.wiki_entity_id = e.entity_id
+        WHERE e.park_id IN UNNEST(@parkIds)
+          AND COALESCE(d.is_visible_in_shows, TRUE) = TRUE
+          AND COALESCE(d.entertainment_type, e.category)
+              IN ('spot_show', 'parade', 'nighttime_spectacular')
+      )
       GROUP BY data_local
     )
     SELECT f.*, s.show_sessions
@@ -823,6 +870,19 @@ export async function getForecastCalendarDays(
 
 // ─── HORÁRIOS OFICIAIS DO PARQUE (disney_park_hours) ────────────────────────
 
+function mapParkHourRows(rows: any[], fallbackTimezone: string): ParkHourSlot[] {
+  return rows.map(r => ({
+    schedule_type: String(r.schedule_type ?? 'Operating'),
+    schedule_date: typeof r.schedule_date === 'object' ? r.schedule_date.value : String(r.schedule_date),
+    timezone: String(r.timezone ?? fallbackTimezone),
+    resort_id: r.resort_id != null ? String(r.resort_id) : null,
+    start_local: String(r.start_local ?? ''),
+    end_local: String(r.end_local ?? ''),
+    start_utc: typeof r.start_utc === 'object' ? r.start_utc.value : String(r.start_utc),
+    end_utc: typeof r.end_utc === 'object' ? r.end_utc.value : String(r.end_utc),
+  }));
+}
+
 export async function getParkHours(
   parkId: number,
   date: string,
@@ -831,6 +891,40 @@ export async function getParkHours(
   const cacheKey = `park_hours:${parkId}:${date}`;
   const cached = cache.get<ParkHourSlot[]>(cacheKey);
   if (cached) return cached;
+
+  if (getParkSource(parkId) === 'wiki') {
+    const wikiQuery = `
+      SELECT
+        CASE h.schedule_type
+          WHEN 'OPERATING' THEN 'Operating'
+          WHEN 'EXTRA_HOURS' THEN 'Early Entry'
+          WHEN 'TICKETED_EVENT' THEN 'Special Ticketed Event'
+          WHEN 'PRIVATE_EVENT' THEN 'Private Event'
+          ELSE h.schedule_type
+        END AS schedule_type,
+        h.schedule_date,
+        COALESCE(h.timezone, @fallbackTimezone) AS timezone,
+        CAST(NULL AS STRING) AS resort_id,
+        FORMAT_TIME('%H:%M:%S', TIME(h.start_utc, COALESCE(h.timezone, @fallbackTimezone))) AS start_local,
+        FORMAT_TIME('%H:%M:%S', TIME(h.end_utc, COALESCE(h.timezone, @fallbackTimezone))) AS end_local,
+        h.start_utc,
+        h.end_utc
+      FROM \`${WIKI_PARK_HOURS_VIEW}\` h
+      WHERE h.park_id = @parkId
+        AND h.schedule_date = @date
+        AND h.start_utc IS NOT NULL
+        AND h.end_utc IS NOT NULL
+      ORDER BY h.start_utc, h.schedule_type
+    `;
+    const [wikiRows] = await bq.query({
+      query: wikiQuery,
+      params: { parkId, date, fallbackTimezone },
+    });
+    const wikiResult = mapParkHourRows(wikiRows as any[], fallbackTimezone);
+    const wikiIsToday = date === getTodayDateInTimezone(fallbackTimezone);
+    cache.set(cacheKey, wikiResult, wikiIsToday ? CACHE_TTL.SHOWS : CACHE_TTL.BACKTEST);
+    return wikiResult;
+  }
 
   const parkIds = await resolveParkIds(parkId);
 
@@ -865,16 +959,7 @@ export async function getParkHours(
     params: { parkIds, date, fallbackTimezone },
   });
 
-  const result: ParkHourSlot[] = (rows as any[]).map(r => ({
-    schedule_type: String(r.schedule_type ?? 'Operating'),
-    schedule_date: typeof r.schedule_date === 'object' ? r.schedule_date.value : String(r.schedule_date),
-    timezone: String(r.timezone ?? fallbackTimezone),
-    resort_id: r.resort_id != null ? String(r.resort_id) : null,
-    start_local: String(r.start_local ?? ''),
-    end_local: String(r.end_local ?? ''),
-    start_utc: typeof r.start_utc === 'object' ? r.start_utc.value : String(r.start_utc),
-    end_utc: typeof r.end_utc === 'object' ? r.end_utc.value : String(r.end_utc),
-  }));
+  const result = mapParkHourRows(rows as any[], fallbackTimezone);
 
   const isToday = date === getTodayDateInTimezone(fallbackTimezone);
   cache.set(cacheKey, result, isToday ? CACHE_TTL.SHOWS : CACHE_TTL.BACKTEST);
@@ -885,7 +970,13 @@ export async function getParkHours(
 
 function normalizeEntertainmentType(rawType: unknown): EntertainmentType {
   const val = String(rawType ?? '').trim();
-  if (val === 'nighttime_spectacular' || val === 'parade' || val === 'spot_show') {
+  if (
+    val === 'nighttime_spectacular' ||
+    val === 'parade' ||
+    val === 'spot_show' ||
+    val === 'keeper_talk' ||
+    val === 'activity'
+  ) {
     return val;
   }
   return 'spot_show';
@@ -900,8 +991,40 @@ export async function getShowsSchedule(
   if (cached) return cached;
 
   let rows: any[] = [];
+  const source = getParkSource(parkId);
 
-  if (parkId === 319) {
+  if (source === 'wiki') {
+    // A dimensão manual (dim_wiki_entities) tem a palavra final; sem ela vale a category do coletor.
+    const query = `
+      WITH ent AS (
+        SELECT
+          e.entity_id,
+          e.entity_name,
+          e.start_utc,
+          e.end_utc,
+          e.timezone,
+          COALESCE(d.entertainment_type, e.category) AS entertainment_type,
+          COALESCE(d.is_visible_in_shows, TRUE) AS visible
+        FROM \`${WIKI_ENTERTAINMENT_VIEW}\` e
+        LEFT JOIN \`${DIM_WIKI_ENTITIES_TABLE}\` d
+          ON d.wiki_entity_id = e.entity_id
+        WHERE e.park_id = @parkId
+          AND e.schedule_date = @date
+          AND e.entity_name IS NOT NULL
+      )
+      SELECT DISTINCT
+        ${WIKI_NUMERIC_ID_SQL} AS atracao_id,
+        entity_name AS nome,
+        FORMAT_TIME('%H:%M:%S', TIME(start_utc, timezone)) AS periodo_de,
+        FORMAT_TIME('%H:%M:%S', TIME(end_utc, timezone)) AS periodo_ate,
+        entertainment_type
+      FROM ent
+      WHERE visible
+        AND entertainment_type IN ('spot_show', 'parade', 'nighttime_spectacular', 'keeper_talk', 'activity')
+      ORDER BY periodo_de, nome
+    `;
+    [rows] = await bq.query({ query, params: { parkId, date } });
+  } else if (source === 'bcw') {
     const query = `
       SELECT DISTINCT atracao_id, nome, periodo_de, periodo_ate, 'spot_show' AS entertainment_type
       FROM \`${SHOWS_TABLE}\`
@@ -909,7 +1032,7 @@ export async function getShowsSchedule(
       ORDER BY periodo_de
     `;
     [rows] = await bq.query({ query, params: { parkId, date } });
-  } else if (isDisneyPark(parkId)) {
+  } else if (source === 'disney') {
     const parkIds = await resolveParkIds(parkId);
     const query = `
       WITH ultima_coleta AS (
@@ -1005,7 +1128,38 @@ export async function getMeetAndGreetSchedule(
   const cached = cache.get<MeetAndGreetSession[]>(cacheKey);
   if (cached) return cached;
 
-  if (parkId === 319) {
+  const source = getParkSource(parkId);
+
+  if (source === 'wiki') {
+    const query = `
+      SELECT DISTINCT
+        ${WIKI_NUMERIC_ID_SQL} AS personagem_id,
+        e.entity_name AS nome,
+        FORMAT_TIME('%H:%M:%S', TIME(e.start_utc, e.timezone)) AS periodo_de,
+        FORMAT_TIME('%H:%M:%S', TIME(e.end_utc, e.timezone)) AS periodo_ate
+      FROM \`${WIKI_ENTERTAINMENT_VIEW}\` e
+      LEFT JOIN \`${DIM_WIKI_ENTITIES_TABLE}\` d
+        ON d.wiki_entity_id = e.entity_id
+      WHERE e.park_id = @parkId
+        AND e.schedule_date = @date
+        AND e.entity_name IS NOT NULL
+        AND COALESCE(d.is_visible_in_shows, TRUE) = TRUE
+        AND COALESCE(d.entertainment_type, e.category) = 'character'
+      ORDER BY periodo_de, nome
+    `;
+    const [rows] = await bq.query({ query, params: { parkId, date } });
+    const result: MeetAndGreetSession[] = rows.map((r: any) => ({
+      personagem_id: Number(r.personagem_id),
+      nome: String(r.nome),
+      area: 'Outros', // o wiki não informa a área do encontro
+      periodo_de: String(r.periodo_de?.value ?? r.periodo_de ?? ''),
+      periodo_ate: String(r.periodo_ate?.value ?? r.periodo_ate ?? ''),
+    }));
+    cache.set(cacheKey, result, CACHE_TTL.SHOWS);
+    return result;
+  }
+
+  if (source === 'bcw') {
     const query = `
       SELECT DISTINCT personagem_id, nome, area, periodo_de, periodo_ate
       FROM \`${MEET_GREET_TABLE}\`
@@ -1026,7 +1180,7 @@ export async function getMeetAndGreetSchedule(
     return result;
   }
 
-  if (isDisneyPark(parkId)) {
+  if (source === 'disney') {
     const parkIds = await resolveParkIds(parkId);
     const isToday = date === getTodayDateInTimezone(timezone);
 

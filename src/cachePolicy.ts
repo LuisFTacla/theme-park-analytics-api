@@ -46,6 +46,7 @@ const DATED_ROUTES = new Set([
 const FIXED_ROUTES: Record<string, CacheTimes> = {
   '/parks': STATIC,
   '/parks/:parkId/timezone': STATIC,
+  '/parks/:parkId/features': STATIC,
   '/parks/:parkId/live': LIVE,
   '/parks/:parkId/calendar': INCLUDES_TODAY,
   '/parks/:parkId/rides/heatmap-history': INCLUDES_TODAY,

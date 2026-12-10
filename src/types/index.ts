@@ -1,5 +1,10 @@
 // src/types/index.ts
-export type EntertainmentType = 'nighttime_spectacular' | 'parade' | 'spot_show';
+export type EntertainmentType =
+  | 'nighttime_spectacular'
+  | 'parade'
+  | 'spot_show'
+  | 'keeper_talk' // bloco "Keeper Talks" (SeaWorld, Busch Gardens)
+  | 'activity';   // bloco "Atividades" (Animation Academy, Storytime, etc.)
 
 export interface Park {
   park_id: number;
@@ -97,6 +102,21 @@ export interface ParkHourSlot {
   end_local: string;       // 'HH:MM:SS' no timezone do parque
   start_utc: string;
   end_utc: string;
+}
+
+// ─── Capacidades por parque (o front decide a UI a partir disto) ────────────
+
+export type ParkDataSource = 'bcw' | 'disney' | 'wiki' | 'none';
+
+export interface ParkFeatures {
+  /** De onde vêm horários, shows e meet & greet do parque. */
+  source: ParkDataSource;
+  /** 'sessions' = horários de sessão; 'queue' = fila (Disney US); 'none' = sem meet & greet. */
+  meet_and_greet: 'sessions' | 'queue' | 'none';
+  /** Shows agrupados em seções (noturnos, desfiles, pontuais, ...) em vez de lista única. */
+  show_sections: boolean;
+  /** Há horários oficiais de funcionamento em /hours. */
+  has_hours: boolean;
 }
 
 export const EPCOT_MEET_GREET_IDS = [6701, 13627];
@@ -200,7 +220,7 @@ export const PARKS: Park[] = [
   { park_id: 2,   park_name: 'Thorpe Park' },
   { park_id: 66,  park_name: 'Universal Studios Hollywood' },
   { park_id: 65,  park_name: 'Universal Studios Orlando' },
-  { park_id: 28,  park_name: 'Walt Disney Studios Paris' },
+  { park_id: 28,  park_name: 'Disney Adventure World' },
 ];
 
 // Mapa de fusos horários por park_id

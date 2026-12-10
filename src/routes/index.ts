@@ -18,6 +18,7 @@ import {
   getShowsSchedule,
   getMeetAndGreetSchedule,
   getParkHours,
+  getParkFeatures,
 } from '../services/bigquery.service';
 import { cacheControlFor } from '../cachePolicy';
 
@@ -227,7 +228,7 @@ router.get('/parks/:parkId/historical-profile', async (req, res, next) => {
 });
 
 // ─── GET /parks/:parkId/shows?date=YYYY-MM-DD ────────────────────────────────
-// Grade de horários de shows do dia (BCW e WDW).
+// Grade de horários de shows do dia (BCW, Disney e parques do ThemeParks.wiki).
 router.get('/parks/:parkId/shows', async (req, res, next) => {
   const id = parseParkId(req, res);
   if (id === null) return;
@@ -247,7 +248,7 @@ router.get('/parks/:parkId/shows', async (req, res, next) => {
 });
 
 // ─── GET /parks/:parkId/meet-and-greet?date=YYYY-MM-DD ───────────────────────
-// Encontros com personagens do dia (BCW com sessões; WDW com tempo de espera).
+// Encontros com personagens do dia (BCW e wiki com sessões; Disney US com tempo de espera).
 router.get('/parks/:parkId/meet-and-greet', async (req, res, next) => {
   const id = parseParkId(req, res);
   if (id === null) return;
@@ -337,6 +338,15 @@ router.get('/parks/:parkId/backtest', async (req, res, next) => {
 
 router.get('/health', (_req: Request, res: Response) => {
   res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// ─── GET /parks/:parkId/features ──────────────────────────────────────────────
+// Capacidades do parque (fonte de dados, modo do meet & greet, seções de shows, horários).
+// O front usa isto em vez de listas de park_id fixas no código.
+router.get('/parks/:parkId/features', (req, res) => {
+  const id = parseParkId(req, res);
+  if (id === null) return;
+  ok(res, getParkFeatures(id));
 });
 
 // ─── GET /parks/:parkId/hours?date=YYYY-MM-DD ─────────────────────────────────
