@@ -9,7 +9,13 @@ import {
   MAGIC_KINGDOM_MECHANICAL_IDS, EPCOT_MECHANICAL_IDS,
   HOLLYWOOD_STUDIOS_MECHANICAL_IDS,
   ANIMAL_KINGDOM_MECHANICAL_IDS,
-  MeetAndGreetSession
+  MeetAndGreetSession,
+  HomeSummaryResponse,
+  ParkInsightItem,
+  TodayEntertainmentSummary,
+  RegionParkComparison,
+  TopWaitRideItem,
+  RegionKey,
 } from '../types';
 
 const MECHANICAL_IDS_BY_PARK: Record<number, number[]> = {
@@ -1270,5 +1276,507 @@ export async function getBacktestData(parkId: number): Promise<BacktestPoint[]> 
   }));
 
   cache.set(cacheKey, result, CACHE_TTL.BACKTEST);
+  return result;
+}
+
+export async function getHomeSummary(): Promise<HomeSummaryResponse> {
+  const cacheKey = 'home_summary';
+  const cached = cache.get<HomeSummaryResponse>(cacheKey);
+  if (cached) return cached;
+
+  const parkNameMap = new Map<number, string>([
+    [8, 'Animal Kingdom'],
+    [319, 'Beto Carrero World'],
+    [24, 'Busch Gardens Tampa'],
+    [17, 'California Adventure'],
+    [16, 'Disneyland'],
+    [4, 'Disneyland Paris'],
+    [5, 'Epcot'],
+    [334, 'Epic Universe'],
+    [15, 'Hersheypark'],
+    [7, 'Hollywood Studios'],
+    [64, 'Islands Of Adventure'],
+    [61, "Knott's Berry Farm"],
+    [6, 'Magic Kingdom'],
+    [9, 'Parc Asterix'],
+    [21, 'Seaworld Orlando'],
+    [32, 'Six Flags Magic Mountain'],
+    [2, 'Thorpe Park'],
+    [66, 'Universal Studios Hollywood'],
+    [65, 'Universal Studios Orlando'],
+    [28, 'Disney Adventure World'],
+  ]);
+
+  const PARK_REGION_MAP = new Map<number, RegionKey>([
+    [6, 'florida'], [5, 'florida'], [7, 'florida'], [8, 'florida'],
+    [65, 'florida'], [64, 'florida'], [334, 'florida'], [21, 'florida'], [24, 'florida'],
+    [16, 'california'], [17, 'california'], [66, 'california'], [32, 'california'], [61, 'california'],
+    [15, 'eua-leste'],
+    [4, 'franca'], [28, 'franca'], [9, 'franca'],
+    [2, 'reino-unido'],
+    [319, 'america-latina'],
+  ]);
+
+  const PARK_TZ_MAP: Record<number, string> = {
+    2: 'Europe/London',
+    4: 'Europe/Paris',
+    5: 'America/New_York',
+    6: 'America/New_York',
+    7: 'America/New_York',
+    8: 'America/New_York',
+    9: 'Europe/Paris',
+    15: 'America/New_York',
+    16: 'America/Los_Angeles',
+    17: 'America/Los_Angeles',
+    21: 'America/New_York',
+    24: 'America/New_York',
+    28: 'Europe/Paris',
+    32: 'America/Los_Angeles',
+    61: 'America/Los_Angeles',
+    64: 'America/New_York',
+    65: 'America/New_York',
+    66: 'America/Los_Angeles',
+    319: 'America/Sao_Paulo',
+    334: 'America/New_York',
+  };
+
+  // Mapeia IDs alternativos (MouseTools -> Canônico) em memória também
+  const toCanonicalId = (rawId: number): number => {
+    for (const [canonical, mtId] of Object.entries(FALLBACK_MOUSETOOLS_PARK_IDS)) {
+      if (Number(mtId) === rawId) return Number(canonical);
+    }
+    return rawId;
+  };
+
+  // 1. Dados ao vivo (últimos 35 min) — parques abertos + Top 10 maiores filas
+  let liveRows: any[] = [];
+  let topRides: TopWaitRideItem[] = [];
+
+  try {
+    const [liveRes] = await bq.query({
+      query: `
+        WITH latest_readings AS (
+          SELECT
+            park_id,
+            ${RIDE_NAME_EXPR} AS ride_name,
+            COALESCE(wait_time, 0) AS wait_time,
+            IFNULL(is_open, FALSE) AS is_open,
+            ROW_NUMBER() OVER (
+              PARTITION BY park_id, ride_id, ${RIDE_NAME_EXPR}
+              ORDER BY timestamp_utc DESC
+            ) AS rn
+          FROM \`${DATASET}\`
+          WHERE timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 35 MINUTE)
+            AND COALESCE(wait_time, 0) <= @maxValid
+            AND (
+              park_id != 319
+              OR EXTRACT(HOUR FROM DATETIME(CURRENT_TIMESTAMP(), 'America/Sao_Paulo')) BETWEEN 10 AND 18
+            )
+        ),
+        active_rides AS (
+          SELECT park_id, ride_name, wait_time
+          FROM latest_readings
+          WHERE rn = 1 AND is_open = TRUE AND wait_time > 0
+        )
+        SELECT
+          park_id,
+          ROUND(AVG(wait_time)) AS avg_wait,
+          COUNT(*) AS open_attractions
+        FROM active_rides
+        GROUP BY park_id
+        HAVING COUNT(*) >= 3
+        ORDER BY avg_wait DESC
+      `,
+      params: { maxValid: MAX_VALID_WAIT_TIME },
+    });
+    liveRows = liveRes as any[];
+
+    const [topRes] = await bq.query({
+      query: `
+        WITH latest_readings AS (
+          SELECT
+            park_id,
+            ${RIDE_NAME_EXPR} AS ride_name,
+            COALESCE(wait_time, 0) AS wait_time,
+            IFNULL(is_open, FALSE) AS is_open,
+            ROW_NUMBER() OVER (
+              PARTITION BY park_id, ride_id, ${RIDE_NAME_EXPR}
+              ORDER BY timestamp_utc DESC
+            ) AS rn
+          FROM \`${DATASET}\`
+          WHERE timestamp_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 35 MINUTE)
+            AND COALESCE(wait_time, 0) <= @maxValid
+            AND (
+              park_id != 319
+              OR EXTRACT(HOUR FROM DATETIME(CURRENT_TIMESTAMP(), 'America/Sao_Paulo')) BETWEEN 10 AND 18
+            )
+        )
+        SELECT park_id, ride_name, wait_time
+        FROM latest_readings
+        WHERE rn = 1 AND is_open = TRUE AND wait_time > 0
+        ORDER BY wait_time DESC
+        LIMIT 10
+      `,
+      params: { maxValid: MAX_VALID_WAIT_TIME },
+    });
+
+    topRides = (topRes as any[]).map((r) => {
+      const pid = toCanonicalId(Number(r.park_id));
+      return {
+        parkId: pid,
+        parkName: parkNameMap.get(pid) ?? `Parque #${pid}`,
+        rideName: String(r.ride_name),
+        waitTime: Number(r.wait_time),
+      };
+    });
+  } catch (err) {
+    console.error('[homeSummary] erro ao buscar filas ao vivo:', err);
+  }
+
+  // 2. Histórico mensal e por dia da semana (insights aleatórios por parque)
+  const insights: ParkInsightItem[] = [];
+  try {
+    const [historyRows] = await bq.query({
+      query: `
+        WITH base AS (
+          SELECT
+            CASE park_id
+              WHEN 80007838 THEN 5
+              WHEN 80007944 THEN 6
+              WHEN 80007998 THEN 7
+              WHEN 80007823 THEN 8
+              WHEN 330339 THEN 16
+              WHEN 336894 THEN 17
+              ELSE park_id
+            END AS park_id,
+            data_local,
+            soma_positivos,
+            n_positivos
+          FROM \`${AGG_DAILY_TABLE}\`
+          WHERE n_positivos > 0
+        ),
+        by_month AS (
+          SELECT
+            park_id,
+            'month' AS kind,
+            EXTRACT(MONTH FROM data_local) AS bucket,
+            SAFE_DIVIDE(SUM(soma_positivos), SUM(n_positivos)) AS avg_wait,
+            COUNT(DISTINCT data_local) AS days_count
+          FROM base
+          GROUP BY park_id, bucket
+          HAVING days_count >= 5
+        ),
+        by_weekday AS (
+          SELECT
+            park_id,
+            'weekday' AS kind,
+            EXTRACT(DAYOFWEEK FROM data_local) AS bucket,
+            SAFE_DIVIDE(SUM(soma_positivos), SUM(n_positivos)) AS avg_wait,
+            COUNT(DISTINCT data_local) AS days_count
+          FROM base
+          GROUP BY park_id, bucket
+          HAVING days_count >= 4
+        )
+        SELECT * FROM by_month
+        UNION ALL
+        SELECT * FROM by_weekday
+      `,
+    });
+
+    const monthNames = [
+      'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+      'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
+    ];
+    const weekdayNames = [
+      'Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira',
+      'Quinta-feira', 'Sexta-feira', 'Sábado',
+    ];
+
+    const byPark = new Map<
+      number,
+      { months: { bucket: number; avg: number }[]; weekdays: { bucket: number; avg: number }[] }
+    >();
+
+    for (const r of historyRows as any[]) {
+      const pid = toCanonicalId(Number(r.park_id));
+      if (!parkNameMap.has(pid)) continue;
+      const entry = byPark.get(pid) ?? { months: [], weekdays: [] };
+      const item = { bucket: Number(r.bucket), avg: Number(r.avg_wait) };
+      if (r.kind === 'month') entry.months.push(item);
+      else entry.weekdays.push(item);
+      byPark.set(pid, entry);
+    }
+
+    for (const [pid, stats] of byPark.entries()) {
+      const parkName = parkNameMap.get(pid)!;
+      const parkId = String(pid);
+
+      if (stats.months.length >= 3) {
+        const sortedMonths = [...stats.months].sort((a, b) => a.avg - b.avg);
+        const quietest = sortedMonths[0];
+        const busiest = sortedMonths[sortedMonths.length - 1];
+        const overallAvg = stats.months.reduce((acc, m) => acc + m.avg, 0) / stats.months.length;
+
+        const busiestDiff = Math.round(((busiest.avg - overallAvg) / overallAvg) * 100);
+        const quietestDiff = Math.round(((overallAvg - quietest.avg) / overallAvg) * 100);
+
+        if (busiestDiff >= 5) {
+          insights.push({
+            parkId,
+            parkName,
+            category: 'busiest_month',
+            tag: 'Alta temporada',
+            headline: `${monthNames[busiest.bucket - 1]} costuma ser o mês mais cheio no ${parkName}`,
+            detail: `Média histórica de ${Math.round(busiest.avg)} min (+${busiestDiff}% acima da média anual)`,
+          });
+        }
+        if (quietestDiff >= 5) {
+          insights.push({
+            parkId,
+            parkName,
+            category: 'quietest_month',
+            tag: 'Melhor época',
+            headline: `${monthNames[quietest.bucket - 1]} costuma ser o mês mais tranquilo no ${parkName}`,
+            detail: `Média histórica de ${Math.round(quietest.avg)} min (${quietestDiff}% abaixo da média anual)`,
+          });
+        }
+      }
+
+      if (stats.weekdays.length >= 5) {
+        const sortedDays = [...stats.weekdays].sort((a, b) => a.avg - b.avg);
+        const quietDay = sortedDays[0];
+        const busyDay = sortedDays[sortedDays.length - 1];
+        const weekAvg = stats.weekdays.reduce((acc, d) => acc + d.avg, 0) / stats.weekdays.length;
+
+        const busyDayDiff = Math.round(((busyDay.avg - weekAvg) / weekAvg) * 100);
+        const quietDayDiff = Math.round(((weekAvg - quietDay.avg) / weekAvg) * 100);
+
+        if (busyDayDiff >= 5) {
+          insights.push({
+            parkId,
+            parkName,
+            category: 'busiest_weekday',
+            tag: 'Dia mais disputado',
+            headline: `${weekdayNames[busyDay.bucket - 1]} costuma ser o dia mais cheio no ${parkName}`,
+            detail: `Média histórica de ${Math.round(busyDay.avg)} min (+${busyDayDiff}% vs. média da semana)`,
+          });
+        }
+        if (quietDayDiff >= 5) {
+          insights.push({
+            parkId,
+            parkName,
+            category: 'quietest_weekday',
+            tag: 'Melhor dia da semana',
+            headline: `${weekdayNames[quietDay.bucket - 1]} costuma ser o dia mais vazio no ${parkName}`,
+            detail: `Média histórica de ${Math.round(quietDay.avg)} min (${quietDayDiff}% abaixo da média da semana)`,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[homeSummary] erro ao calcular insights históricos:', err);
+  }
+
+  // 3. Comparativo por Região (média ao vivo vs. baseline histórica da hora local)
+  const regionComparison: RegionParkComparison[] = [];
+  try {
+    const [hourlyBaselineRows] = await bq.query({
+      query: `
+        SELECT
+          CASE park_id
+            WHEN 80007838 THEN 5
+            WHEN 80007944 THEN 6
+            WHEN 80007998 THEN 7
+            WHEN 80007823 THEN 8
+            WHEN 330339 THEN 16
+            WHEN 336894 THEN 17
+            ELSE park_id
+          END AS park_id,
+          hora,
+          SAFE_DIVIDE(SUM(soma_validos), SUM(n_validos)) AS avg_wait
+        FROM \`${AGG_PROFILE_TABLE}\`
+        WHERE n_validos > 0
+        GROUP BY park_id, hora
+      `,
+    });
+
+    const baselineByParkHour = new Map<string, number>();
+    for (const r of hourlyBaselineRows as any[]) {
+      baselineByParkHour.set(`${Number(r.park_id)}:${Number(r.hora)}`, Number(r.avg_wait));
+    }
+
+    const liveByPark = new Map<number, number>();
+    for (const r of liveRows) {
+      liveByPark.set(toCanonicalId(Number(r.park_id)), Number(r.avg_wait));
+    }
+
+    for (const [pid, region] of PARK_REGION_MAP.entries()) {
+      const parkName = parkNameMap.get(pid);
+      if (!parkName) continue;
+
+      const tz = PARK_TZ_MAP[pid] ?? 'America/New_York';
+      const localHour =
+        Number(
+          new Intl.DateTimeFormat('en-GB', {
+            timeZone: tz,
+            hour: '2-digit',
+            hour12: false,
+          }).format(new Date())
+        ) % 24;
+
+      const currentAvg = liveByPark.get(pid) ?? null;
+      const normalAvg = baselineByParkHour.get(`${pid}:${localHour}`) ?? null;
+
+      let diffPercent: number | null = null;
+      if (currentAvg != null && normalAvg != null && normalAvg > 0) {
+        diffPercent = Math.round(((currentAvg - normalAvg) / normalAvg) * 100);
+      }
+
+      regionComparison.push({
+        parkId: pid,
+        parkName,
+        region,
+        avgWait: currentAvg,
+        diffPercent,
+        isOpen: currentAvg != null,
+      });
+    }
+
+    regionComparison.sort((a, b) => {
+      if (a.isOpen && !b.isOpen) return -1;
+      if (!a.isOpen && b.isOpen) return 1;
+      if (a.avgWait != null && b.avgWait != null) return b.avgWait - a.avgWait;
+      return a.parkName.localeCompare(b.parkName);
+    });
+  } catch (err) {
+    console.error('[homeSummary] erro ao calcular comparativo regional:', err);
+  }
+
+  // 4. Resumo de Entretenimento de Hoje (shows + meet & greet)
+  let todayEntertainment: TodayEntertainmentSummary[] = [];
+  try {
+    const todayUsa = getTodayDateInTimezone('America/New_York');
+    const todayBr = getTodayDateInTimezone('America/Sao_Paulo');
+    const todayEu = getTodayDateInTimezone('Europe/Paris');
+
+    const [entRows] = await bq.query({
+      query: `
+        WITH all_events AS (
+          SELECT
+            park_id,
+            nome AS title,
+            SUBSTR(CAST(periodo_de AS STRING), 1, 5) AS start_hhmm,
+            'spot_show' AS kind
+          FROM \`${SHOWS_TABLE}\`
+          WHERE data_local = @todayBr AND nome != 'Portal da Escuridão'
+
+          UNION ALL
+
+          SELECT
+            park_id,
+            nome AS title,
+            SUBSTR(CAST(periodo_de AS STRING), 1, 5) AS start_hhmm,
+            'character' AS kind
+          FROM \`${MEET_GREET_TABLE}\`
+          WHERE data_local = @todayBr
+
+          UNION ALL
+
+          SELECT
+            e.park_id,
+            e.entity_name AS title,
+            FORMAT_TIME('%H:%M', TIME(e.start_utc, e.timezone)) AS start_hhmm,
+            COALESCE(d.entertainment_type, e.category) AS kind
+          FROM \`${WIKI_ENTERTAINMENT_VIEW}\` e
+          LEFT JOIN \`${DIM_WIKI_ENTITIES_TABLE}\` d ON d.wiki_entity_id = e.entity_id
+          WHERE e.schedule_date IN (@todayUsa, @todayEu)
+            AND COALESCE(d.is_visible_in_shows, TRUE) = TRUE
+            AND e.entity_name IS NOT NULL
+
+          UNION ALL
+
+          SELECT
+            CASE e.park_id
+              WHEN 80007838 THEN 5
+              WHEN 80007944 THEN 6
+              WHEN 80007998 THEN 7
+              WHEN 80007823 THEN 8
+              WHEN 330339 THEN 16
+              WHEN 336894 THEN 17
+              ELSE e.park_id
+            END AS park_id,
+            e.entity_name AS title,
+            FORMAT_TIME('%H:%M', TIME(e.start_utc, COALESCE(e.timezone, 'America/New_York'))) AS start_hhmm,
+            CASE
+              WHEN REGEXP_CONTAINS(LOWER(e.entity_name), r'(fireworks|fantasmic|world of color|luminous|happily ever after|projection|nighttime)')
+                OR EXTRACT(HOUR FROM TIME(e.start_utc, COALESCE(e.timezone, 'America/New_York'))) >= 20
+                THEN 'nighttime_spectacular'
+              ELSE 'spot_show'
+            END AS kind
+          FROM \`${DISNEY_ENTERTAINMENT_TABLE}\` e
+          WHERE e.schedule_date = @todayUsa
+            AND e.entity_name IS NOT NULL
+            AND e.start_utc IS NOT NULL
+            AND LOWER(COALESCE(e.category, '')) != 'character'
+        )
+        SELECT
+          park_id,
+          COUNTIF(kind IN ('spot_show', 'parade', 'nighttime_spectacular', 'keeper_talk', 'activity')) AS show_sessions,
+          COUNTIF(kind = 'character') AS meet_greet_sessions,
+          ARRAY_AGG(
+            IF(kind = 'nighttime_spectacular', CONCAT(title, ' às ', start_hhmm), NULL)
+            IGNORE NULLS
+            ORDER BY start_hhmm DESC
+            LIMIT 1
+          )[SAFE_OFFSET(0)] AS nighttime_highlight
+        FROM all_events
+        GROUP BY park_id
+        HAVING show_sessions > 0 OR meet_greet_sessions > 0
+      `,
+      params: { todayUsa, todayBr, todayEu },
+    });
+
+    todayEntertainment = (entRows as any[])
+      .map((r) => {
+        const pid = toCanonicalId(Number(r.park_id));
+        const parkName = parkNameMap.get(pid);
+        if (!parkName) return null;
+        return {
+          parkId: pid,
+          parkName,
+          nighttimeHighlight: r.nighttime_highlight ? String(r.nighttime_highlight) : null,
+          showSessionsCount: Number(r.show_sessions ?? 0),
+          meetGreetCount: Number(r.meet_greet_sessions ?? 0),
+        };
+      })
+      .filter((item): item is TodayEntertainmentSummary => Boolean(item));
+  } catch (err) {
+    console.error('[homeSummary] erro ao buscar entretenimento de hoje:', err);
+  }
+
+  const busiestRow = liveRows[0] ?? null;
+  const quietestRow = liveRows.length > 0 ? liveRows[liveRows.length - 1] : null;
+
+  const formatParkHighlight = (row: any) => {
+    const id = toCanonicalId(Number(row.park_id));
+    return {
+      parkId: String(id),
+      parkName: parkNameMap.get(id) ?? `Parque #${id}`,
+      avgWait: Number(row.avg_wait),
+      openAttractions: Number(row.open_attractions),
+    };
+  };
+
+  const result: HomeSummaryResponse = {
+    busiest: busiestRow ? formatParkHighlight(busiestRow) : null,
+    quietest: quietestRow ? formatParkHighlight(quietestRow) : null,
+    insights,
+    regionComparison,
+    topRides,
+    todayEntertainment,
+    updatedAt: new Date().toISOString(),
+  };
+
+  cache.set(cacheKey, result, 600);
   return result;
 }

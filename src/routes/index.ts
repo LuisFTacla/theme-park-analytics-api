@@ -19,6 +19,7 @@ import {
   getMeetAndGreetSchedule,
   getParkHours,
   getParkFeatures,
+  getHomeSummary,
 } from '../services/bigquery.service';
 import { cacheControlFor } from '../cachePolicy';
 
@@ -365,6 +366,16 @@ router.get('/parks/:parkId/hours', async (req, res, next) => {
     const tz = TZ_MAP[id] ?? 'America/New_York';
     const data = await getParkHours(id, date, tz);
     ok(res, data);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── GET /home/summary ────────────────────────────────────────────────────────
+router.get('/home/summary', async (_req, res, next) => {
+  try {
+    const summary = await getHomeSummary();
+    ok(res, summary);
   } catch (err) {
     next(err);
   }
