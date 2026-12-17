@@ -6,6 +6,32 @@ export type EntertainmentType =
   | 'keeper_talk' // bloco "Keeper Talks" (SeaWorld, Busch Gardens)
   | 'activity';   // bloco "Atividades" (Animation Academy, Storytime, etc.)
 
+export interface ParkInsightItem {
+  parkId: string;
+  parkName: string;
+  category: 'busiest_month' | 'quietest_month' | 'busiest_weekday' | 'quietest_weekday';
+  tag: string;       // ex: "MÊS MAIS CHEIO", "MELHOR DIA DA SEMANA"
+  headline: string;  // ex: "Setembro costuma ser o mês mais tranquilo no Magic Kingdom"
+  detail: string;    // ex: "Média histórica de 21 min (26% abaixo da média anual)"
+}
+
+export interface HomeSummaryResponse {
+  busiest: {
+    parkId: string;
+    parkName: string;
+    avgWait: number;
+    openAttractions: number;
+  } | null;
+  quietest: {
+    parkId: string;
+    parkName: string;
+    avgWait: number;
+    openAttractions: number;
+  } | null;
+  insights: ParkInsightItem[];
+  updatedAt: string;
+}
+
 export interface Park {
   park_id: number;
   park_name: string;
@@ -201,49 +227,49 @@ export interface ApiError {
 // Lista fixa em vez de SELECT DISTINCT na tabela, que lia ~1 GB a cada chamada.
 // Ao adicionar um parque na coleta, adicione aqui e no TZ_MAP também.
 export const PARKS: Park[] = [
-  { park_id: 8,   park_name: 'Animal Kingdom' },
+  { park_id: 8, park_name: 'Animal Kingdom' },
   { park_id: 319, park_name: 'Beto Carrero World' },
-  { park_id: 24,  park_name: 'Busch Gardens Tampa' },
-  { park_id: 17,  park_name: 'California Adventure' },
-  { park_id: 16,  park_name: 'Disneyland' },
-  { park_id: 4,   park_name: 'Disneyland Paris' },
-  { park_id: 5,   park_name: 'Epcot' },
+  { park_id: 24, park_name: 'Busch Gardens Tampa' },
+  { park_id: 17, park_name: 'California Adventure' },
+  { park_id: 16, park_name: 'Disneyland' },
+  { park_id: 4, park_name: 'Disneyland Paris' },
+  { park_id: 5, park_name: 'Epcot' },
   { park_id: 334, park_name: 'Epic Universe' },
-  { park_id: 15,  park_name: 'Hersheypark' },
-  { park_id: 7,   park_name: 'Hollywood Studios' },
-  { park_id: 64,  park_name: 'Islands Of Adventure' },
-  { park_id: 61,  park_name: "Knott's Berry Farm" },
-  { park_id: 6,   park_name: 'Magic Kingdom' },
-  { park_id: 9,   park_name: 'Parc Asterix' },
-  { park_id: 21,  park_name: 'Seaworld Orlando' },
-  { park_id: 32,  park_name: 'Six Flags Magic Mountain' },
-  { park_id: 2,   park_name: 'Thorpe Park' },
-  { park_id: 66,  park_name: 'Universal Studios Hollywood' },
-  { park_id: 65,  park_name: 'Universal Studios Orlando' },
-  { park_id: 28,  park_name: 'Disney Adventure World' },
+  { park_id: 15, park_name: 'Hersheypark' },
+  { park_id: 7, park_name: 'Hollywood Studios' },
+  { park_id: 64, park_name: 'Islands Of Adventure' },
+  { park_id: 61, park_name: "Knott's Berry Farm" },
+  { park_id: 6, park_name: 'Magic Kingdom' },
+  { park_id: 9, park_name: 'Parc Asterix' },
+  { park_id: 21, park_name: 'Seaworld Orlando' },
+  { park_id: 32, park_name: 'Six Flags Magic Mountain' },
+  { park_id: 2, park_name: 'Thorpe Park' },
+  { park_id: 66, park_name: 'Universal Studios Hollywood' },
+  { park_id: 65, park_name: 'Universal Studios Orlando' },
+  { park_id: 28, park_name: 'Disney Adventure World' },
 ];
 
 // Mapa de fusos horários por park_id
 export const TZ_MAP: Record<number, string> = {
   319: 'America/Sao_Paulo',
-  2:   'Europe/London',
-  4:   'Europe/Paris',
-  5:   'America/New_York',
-  6:   'America/New_York',
-  7:   'America/New_York',
-  8:   'America/New_York',
-  9:   'Europe/Paris',
-  15:  'America/New_York',
-  16:  'America/Los_Angeles',
-  17:  'America/Los_Angeles',
-  21:  'America/New_York',
-  24:  'America/New_York',
-  28:  'Europe/Paris',
-  32:  'America/Los_Angeles',
-  61:  'America/Los_Angeles',
-  64:  'America/New_York',
-  65:  'America/New_York',
-  66:  'America/Los_Angeles',
+  2: 'Europe/London',
+  4: 'Europe/Paris',
+  5: 'America/New_York',
+  6: 'America/New_York',
+  7: 'America/New_York',
+  8: 'America/New_York',
+  9: 'Europe/Paris',
+  15: 'America/New_York',
+  16: 'America/Los_Angeles',
+  17: 'America/Los_Angeles',
+  21: 'America/New_York',
+  24: 'America/New_York',
+  28: 'Europe/Paris',
+  32: 'America/Los_Angeles',
+  61: 'America/Los_Angeles',
+  64: 'America/New_York',
+  65: 'America/New_York',
+  66: 'America/Los_Angeles',
   334: 'America/New_York',
 };
 
@@ -285,3 +311,55 @@ export const MECHANICAL_IDS_BY_PARK: Record<number, number[]> = {
   7: HOLLYWOOD_STUDIOS_MECHANICAL_IDS,
   8: ANIMAL_KINGDOM_MECHANICAL_IDS,
 };
+
+export type RegionKey =
+  | 'florida'
+  | 'california'
+  | 'eua-leste'
+  | 'franca'
+  | 'reino-unido'
+  | 'america-latina';
+
+export interface RegionParkComparison {
+  parkId: number;
+  parkName: string;
+  region: RegionKey;
+  avgWait: number | null;       // null se fechado agora
+  diffPercent: number | null;   // vs. média histórica na hora atual (ex: -41, +12)
+  isOpen: boolean;
+}
+
+export interface TopWaitRideItem {
+  parkId: number;
+  parkName: string;
+  rideName: string;
+  waitTime: number;
+}
+
+export interface TodayEntertainmentSummary {
+  parkId: number;
+  parkName: string;
+  nighttimeHighlight: string | null; // ex: "Disney Tales of Magic às 22:00"
+  showSessionsCount: number;
+  meetGreetCount: number;
+}
+
+export interface HomeSummaryResponse {
+  busiest: {
+    parkId: string;
+    parkName: string;
+    avgWait: number;
+    openAttractions: number;
+  } | null;
+  quietest: {
+    parkId: string;
+    parkName: string;
+    avgWait: number;
+    openAttractions: number;
+  } | null;
+  insights: ParkInsightItem[];
+  regionComparison: RegionParkComparison[];
+  topRides: TopWaitRideItem[];
+  todayEntertainment: TodayEntertainmentSummary[];
+  updatedAt: string;
+}
